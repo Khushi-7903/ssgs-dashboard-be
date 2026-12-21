@@ -5,6 +5,7 @@ import userRoutes from "./user.routes.js";
 import activityRoutes from "./activity.routes.js";
 import attendanceRoutes from "./attendance.routes.js";
 import notificationRoutes from "./notification.routes.js";
+import locationRoutes from "./location.routes.js";
 
 const router = Router();
 
@@ -22,5 +23,6 @@ router.use("/users", userRoutes);
 router.use("/history", activityRoutes);
 router.use("/attendance", attendanceRoutes);
 router.use("/notifications", notificationRoutes);
+router.use("/locations", locationRoutes);
 
 export default router;
