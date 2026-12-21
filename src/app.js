@@ -15,6 +15,7 @@ app.use(
   cors({
     origin: env.clientUrl,
     credentials: true,
+    // credentials: true,
   })
 );
 app.use(express.json());
