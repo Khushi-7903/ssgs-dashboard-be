@@ -1,0 +1,57 @@
+import mongoose from "mongoose";
+
+const locationPointSchema = new mongoose.Schema(
+  {
+    lat: { type: Number, default: null },
+    lng: { type: Number, default: null },
+    accuracy: { type: Number, default: null }, // meters
+    address: { type: String, default: "", trim: true },
+  },
+  { _id: false }
+);
+
+const attendanceSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    dateKey: {
+      type: String, // YYYY-MM-DD (IST)
+      required: true,
+    },
+    inTimestamp: {
+      type: Date,
+      default: null,
+    },
+    inLocation: {
+      type: locationPointSchema,
+      default: () => ({}),
+    },
+    outTimestamp: {
+      type: Date,
+      default: null,
+    },
+    outLocation: {
+      type: locationPointSchema,
+      default: () => ({}),
+    },
+    workingSeconds: {
+      type: Number,
+      default: null,
+    },
+    reason: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+  },
+  {
+    timestamps: true,
+  }
+);
+
+attendanceSchema.index({ userId: 1, dateKey: 1 }, { unique: true });
+
+export const Attendance = mongoose.model("Attendance", attendanceSchema);

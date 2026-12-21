@@ -8,7 +8,7 @@ const INITIAL_USERS = [
     name: "Anish Chaudhary",
     username: "anish",
     email: "anish@shraddhasurveying.com",
-    password: "Password@123",
+    password: "anish123",
     role: ROLES.OWNER,
     designation: "Co-Founder & Operations Head",
   },
@@ -42,16 +42,19 @@ async function seedUsers() {
   await connectDB();
 
   for (const item of INITIAL_USERS) {
+    const passwordHash = await hashPassword(item.password);
     const existing = await User.findOne({
       $or: [{ username: item.username }, { email: item.email }],
     });
 
     if (existing) {
-      console.log(`[Seed] Already exists: ${item.username} (${item.role})`);
+      existing.role = item.role;
+      existing.passwordHash = passwordHash;
+      await existing.save();
+      console.log(`[Seed] Updated user: ${item.username} (role: ${item.role})`);
       continue;
     }
 
-    const passwordHash = await hashPassword(item.password);
     await User.create({
       name: item.name,
       username: item.username,
@@ -62,7 +65,7 @@ async function seedUsers() {
       isActive: true,
     });
 
-    console.log(`[Seed] Created user: ${item.username} (${item.role})`);
+    console.log(`[Seed] Created user: ${item.username} (role: ${item.role})`);
   }
 
   await disconnectDB();

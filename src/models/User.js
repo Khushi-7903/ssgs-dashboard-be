@@ -28,7 +28,7 @@ const userSchema = new mongoose.Schema(
       select: false,
     },
     role: {
-      type: String,
+      type: Number,
       enum: Object.values(ROLES),
       default: ROLES.EMPLOYEE,
       required: true,
