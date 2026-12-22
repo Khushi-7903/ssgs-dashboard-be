@@ -1,7 +1,77 @@
+import { ROLES } from "../config/constants.js";
 import { Attendance } from "../models/Attendance.js";
+import { LiveLocation } from "../models/LiveLocation.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getDateKey } from "../utils/dateTime.js";
-import { reverseGeocode } from "./geocode.service.js";
+import { reverseGeocode, reverseGeocodeDetailed } from "./geocode.service.js";
+import {
+  formatAttendanceSummary,
+  markMyLocationOffline,
+  upsertMyLiveLocation,
+} from "./location.service.js";
+import { emitToRole } from "./sse.service.js";
+
+const resolveFullLocationPoint = async (userId, lat, lng, accuracy) => {
+  let finalLat = lat;
+  let finalLng = lng;
+  let finalAccuracy = accuracy;
+
+  // Fallback to recent LiveLocation (within 5 min) if browser GPS timed out during login/logout
+  if (finalLat == null || finalLng == null) {
+    const recentLive = await LiveLocation.findOne({ userId }).lean();
+    if (
+      recentLive &&
+      recentLive.lat != null &&
+      recentLive.lng != null &&
+      recentLive.lastUpdatedAt &&
+      Date.now() - new Date(recentLive.lastUpdatedAt).getTime() < 30 * 60 * 1000
+    ) {
+      return {
+        lat: recentLive.lat,
+        lng: recentLive.lng,
+        accuracy: recentLive.accuracy ?? null,
+        address: recentLive.address || "",
+        shortAddress: recentLive.shortAddress || "",
+        nearbyPlaces: recentLive.nearbyPlaces || [],
+        addressDetails: recentLive.addressDetails || {},
+        usedFallback: true,
+      };
+    }
+    return {
+      lat: null,
+      lng: null,
+      accuracy: null,
+      address: "",
+      shortAddress: "",
+      nearbyPlaces: [],
+      addressDetails: {},
+      usedFallback: false,
+    };
+  }
+
+  const detailed = await reverseGeocodeDetailed(finalLat, finalLng);
+  const address =
+    detailed?.formattedAddress || (await reverseGeocode(finalLat, finalLng));
+
+  return {
+    lat: Number(finalLat),
+    lng: Number(finalLng),
+    accuracy: finalAccuracy != null ? Math.round(Number(finalAccuracy)) : null,
+    address,
+    shortAddress: detailed?.shortAddress || "",
+    nearbyPlaces: detailed?.nearbyPlaces || [],
+    addressDetails: detailed?.addressDetails || {},
+    usedFallback: false,
+  };
+};
+
+const emitAttendanceUpdate = (userId, dateKey, recordDoc) => {
+  emitToRole(ROLES.OWNER, "attendance:updated", {
+    userId: String(userId),
+    dateKey,
+    attendance: formatAttendanceSummary(recordDoc),
+  });
+};
 
 const formatRecord = (doc) => ({
   id: doc._id,
@@ -35,18 +105,31 @@ export const punchIn = async ({
     throw new ApiError(400, "Already logged in for today");
   }
 
-  const address = await reverseGeocode(lat, lng);
+  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const record = await Attendance.create({
     userId,
     dateKey,
     inTimestamp: now,
     inLocation: {
-      lat,
-      lng,
-      accuracy: accuracy != null ? Math.round(Number(accuracy)) : null,
-      address,
+      lat: locPoint.lat,
+      lng: locPoint.lng,
+      accuracy: locPoint.accuracy,
+      address: locPoint.address,
+      shortAddress: locPoint.shortAddress,
+      nearbyPlaces: locPoint.nearbyPlaces,
+      addressDetails: locPoint.addressDetails,
     },
   });
+
+  if (locPoint.lat != null && locPoint.lng != null && !locPoint.usedFallback) {
+    await upsertMyLiveLocation({
+      userId,
+      lat: locPoint.lat,
+      lng: locPoint.lng,
+      accuracy: locPoint.accuracy,
+    }).catch(() => {});
+  }
+  emitAttendanceUpdate(userId, dateKey, record);
 
   return formatRecord(record);
 };
@@ -68,7 +151,7 @@ export const punchOut = async ({
     throw new ApiError(400, "Already logged out for today");
   }
 
-  const address = await reverseGeocode(lat, lng);
+  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const workingSeconds = Math.max(
     0,
     Math.floor((now.getTime() - new Date(record.inTimestamp).getTime()) / 1000)
@@ -76,13 +159,162 @@ export const punchOut = async ({
 
   record.outTimestamp = now;
   record.outLocation = {
-    lat,
-    lng,
-    accuracy: accuracy != null ? Math.round(Number(accuracy)) : null,
-    address,
+    lat: locPoint.lat,
+    lng: locPoint.lng,
+    accuracy: locPoint.accuracy,
+    address: locPoint.address,
+    shortAddress: locPoint.shortAddress,
+    nearbyPlaces: locPoint.nearbyPlaces,
+    addressDetails: locPoint.addressDetails,
   };
   record.workingSeconds = workingSeconds;
   await record.save();
+
+  if (locPoint.lat != null && locPoint.lng != null && !locPoint.usedFallback) {
+    await upsertMyLiveLocation({
+      userId,
+      lat: locPoint.lat,
+      lng: locPoint.lng,
+      accuracy: locPoint.accuracy,
+    }).catch(() => {});
+  }
+  emitAttendanceUpdate(userId, dateKey, record);
+
+  return formatRecord(record);
+};
+
+/**
+ * Automatically records portal login time & live location for today (both Admin & Employee).
+ * Keeps the first login timestamp/location if already logged in today, or fills missing location.
+ */
+export const recordLoginAttendance = async ({
+  userId,
+  lat = null,
+  lng = null,
+  accuracy = null,
+}) => {
+  const now = new Date();
+  const dateKey = getDateKey(now);
+  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
+  const hasCoords = locPoint.lat != null && locPoint.lng != null;
+
+  let record = await Attendance.findOne({ userId, dateKey });
+
+  if (!record) {
+    record = await Attendance.create({
+      userId,
+      dateKey,
+      inTimestamp: now,
+      inLocation: {
+        lat: locPoint.lat,
+        lng: locPoint.lng,
+        accuracy: locPoint.accuracy,
+        address: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      },
+    });
+  } else {
+    let changed = false;
+    if (!record.inTimestamp) {
+      record.inTimestamp = now;
+      changed = true;
+    }
+    if (hasCoords && record.inLocation?.lat == null) {
+      record.inLocation = {
+        lat: locPoint.lat,
+        lng: locPoint.lng,
+        accuracy: locPoint.accuracy,
+        address: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      };
+      changed = true;
+    }
+    if (changed) {
+      await record.save();
+    }
+  }
+
+  if (hasCoords && !locPoint.usedFallback) {
+    await upsertMyLiveLocation({
+      userId,
+      lat: locPoint.lat,
+      lng: locPoint.lng,
+      accuracy: locPoint.accuracy,
+    }).catch(() => {});
+  }
+  emitAttendanceUpdate(userId, dateKey, record);
+
+  return formatRecord(record);
+};
+
+/**
+ * Automatically records portal logout time, live location & working duration for today
+ * (both Admin & Employee). Updates outTimestamp/outLocation on each logout.
+ */
+export const recordLogoutAttendance = async ({
+  userId,
+  lat = null,
+  lng = null,
+  accuracy = null,
+}) => {
+  const now = new Date();
+  const dateKey = getDateKey(now);
+  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
+  const hasCoords = locPoint.lat != null && locPoint.lng != null;
+
+  let record = await Attendance.findOne({ userId, dateKey });
+
+  if (!record) {
+    record = await Attendance.create({
+      userId,
+      dateKey,
+      inTimestamp: now,
+      outTimestamp: now,
+      workingSeconds: 0,
+      outLocation: {
+        lat: locPoint.lat,
+        lng: locPoint.lng,
+        accuracy: locPoint.accuracy,
+        address: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      },
+    });
+  } else {
+    const startMs = record.inTimestamp
+      ? new Date(record.inTimestamp).getTime()
+      : now.getTime();
+    record.outTimestamp = now;
+    record.workingSeconds = Math.max(0, Math.floor((now.getTime() - startMs) / 1000));
+    if (hasCoords || !record.outLocation?.address) {
+      record.outLocation = {
+        lat: locPoint.lat,
+        lng: locPoint.lng,
+        accuracy: locPoint.accuracy,
+        address: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      };
+    }
+    await record.save();
+  }
+
+  if (hasCoords && !locPoint.usedFallback) {
+    await upsertMyLiveLocation({
+      userId,
+      lat: locPoint.lat,
+      lng: locPoint.lng,
+      accuracy: locPoint.accuracy,
+    }).catch(() => {});
+  }
+  await markMyLocationOffline(userId).catch(() => {});
+  emitAttendanceUpdate(userId, dateKey, record);
 
   return formatRecord(record);
 };
