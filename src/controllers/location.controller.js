@@ -24,8 +24,8 @@ export const setMyLocationOffline = asyncHandler(async (req, res) => {
 });
 
 export const getMyLocation = asyncHandler(async (req, res) => {
-  const location = await getMyLiveLocation(req.user.id);
-  return sendSuccess(res, 200, "My live location", { location });
+  const result = await getMyLiveLocation(req.user.id, { date: req.query?.date });
+  return sendSuccess(res, 200, "My live location", result);
 });
 
 export const getTeamLocations = asyncHandler(async (req, res) => {

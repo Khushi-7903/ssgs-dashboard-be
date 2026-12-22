@@ -1,4 +1,5 @@
 import { ROLES } from "../config/constants.js";
+import { Attendance } from "../models/Attendance.js";
 import { LiveLocation } from "../models/LiveLocation.js";
 import { LocationHistory } from "../models/LocationHistory.js";
 import { User } from "../models/User.js";
@@ -37,7 +38,43 @@ const formatHistoryPoint = (h) => ({
   recordedAt: h.recordedAt,
 });
 
-const formatLocationRecord = (doc, userDoc = null, history = []) => {
+export const formatAttendanceSummary = (att) => {
+  if (!att) return null;
+  return {
+    inTimestamp: att.inTimestamp ? new Date(att.inTimestamp).getTime() : null,
+    outTimestamp: att.outTimestamp ? new Date(att.outTimestamp).getTime() : null,
+    workingSeconds: att.workingSeconds ?? null,
+    inLocation: att.inLocation
+      ? {
+          lat: att.inLocation.lat ?? null,
+          lng: att.inLocation.lng ?? null,
+          accuracy: att.inLocation.accuracy ?? null,
+          address: att.inLocation.address || "",
+          shortAddress: att.inLocation.shortAddress || "",
+          nearbyPlaces: att.inLocation.nearbyPlaces || [],
+          addressDetails: att.inLocation.addressDetails || {},
+        }
+      : null,
+    outLocation: att.outLocation
+      ? {
+          lat: att.outLocation.lat ?? null,
+          lng: att.outLocation.lng ?? null,
+          accuracy: att.outLocation.accuracy ?? null,
+          address: att.outLocation.address || "",
+          shortAddress: att.outLocation.shortAddress || "",
+          nearbyPlaces: att.outLocation.nearbyPlaces || [],
+          addressDetails: att.outLocation.addressDetails || {},
+        }
+      : null,
+  };
+};
+
+const formatLocationRecord = (
+  doc,
+  userDoc = null,
+  history = [],
+  attendanceDoc = undefined
+) => {
   const u = userDoc || doc?.userId;
   const userObj =
     u && typeof u === "object" && u._id
@@ -51,7 +88,7 @@ const formatLocationRecord = (doc, userDoc = null, history = []) => {
         }
       : null;
 
-  return {
+  const base = {
     userId: userObj ? userObj.id : String(doc?.userId || ""),
     user: userObj,
     lat: doc?.lat ?? null,
@@ -65,6 +102,12 @@ const formatLocationRecord = (doc, userDoc = null, history = []) => {
     lastUpdatedAt: doc?.lastUpdatedAt || doc?.recordedAt || null,
     history,
   };
+
+  if (attendanceDoc !== undefined) {
+    base.attendance = formatAttendanceSummary(attendanceDoc);
+  }
+
+  return base;
 };
 
 export const upsertMyLiveLocation = async ({ userId, lat, lng, accuracy }) => {
@@ -158,6 +201,29 @@ export const upsertMyLiveLocation = async ({ userId, lat, lng, accuracy }) => {
     latestPoint = formatHistoryPoint(createdHistory);
   }
 
+  // Backfill today's Attendance.inLocation if login happened before GPS lock completed
+  await Attendance.findOneAndUpdate(
+    {
+      userId,
+      dateKey,
+      inTimestamp: { $ne: null },
+      "inLocation.lat": null,
+    },
+    {
+      $set: {
+        inLocation: {
+          lat: parsedLat,
+          lng: parsedLng,
+          accuracy: cleanAccuracy,
+          address: geo.formattedAddress || "",
+          shortAddress: geo.shortAddress || "",
+          nearbyPlaces: geo.nearbyPlaces || [],
+          addressDetails: geo.addressDetails || {},
+        },
+      },
+    }
+  ).catch(() => {});
+
   const formatted = formatLocationRecord(
     updated,
     null,
@@ -185,13 +251,40 @@ export const markMyLocationOffline = async (userId) => {
   return formatted;
 };
 
-export const getMyLiveLocation = async (userId) => {
-  const doc = await LiveLocation.findOne({ userId }).populate(
-    "userId",
-    "name username email role designation"
-  );
-  if (!doc) return null;
-  return formatLocationRecord(doc);
+export const getMyLiveLocation = async (userId, { date } = {}) => {
+  const todayKey = getDateKey();
+  const dateKey =
+    typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+      ? date.trim()
+      : todayKey;
+  const isToday = dateKey === todayKey;
+
+  const [userDoc, historyDocs, attendanceDoc, liveDoc] = await Promise.all([
+    User.findById(userId).select("name username email role designation").lean(),
+    LocationHistory.find({ userId, dateKey }).sort({ recordedAt: -1 }).lean(),
+    Attendance.findOne({ userId, dateKey }).lean(),
+    isToday ? LiveLocation.findOne({ userId }).lean() : Promise.resolve(null),
+  ]);
+
+  if (!userDoc) return { dateKey, isToday, location: null };
+
+  const history = historyDocs.map(formatHistoryPoint);
+  let location = null;
+
+  if (isToday) {
+    if (liveDoc) {
+      location = formatLocationRecord(liveDoc, userDoc, history, attendanceDoc);
+    } else if (history.length > 0) {
+      location = formatLocationRecord(history[0], userDoc, history, attendanceDoc);
+    } else {
+      location = formatLocationRecord(null, userDoc, [], attendanceDoc);
+    }
+  } else {
+    const latestOnDate = history[0] || null;
+    location = formatLocationRecord(latestOnDate, userDoc, history, attendanceDoc);
+  }
+
+  return { dateKey, isToday, location };
 };
 
 export const getTeamLiveLocations = async ({ date } = {}) => {
@@ -202,12 +295,13 @@ export const getTeamLiveLocations = async ({ date } = {}) => {
       : todayKey;
   const isToday = dateKey === todayKey;
 
-  const [users, historyDocs, liveDocs] = await Promise.all([
+  const [users, historyDocs, attendanceDocs, liveDocs] = await Promise.all([
     User.find({ isActive: true })
       .select("name username email role designation")
       .sort({ role: 1, name: 1 })
       .lean(),
     LocationHistory.find({ dateKey }).sort({ recordedAt: -1 }).lean(),
+    Attendance.find({ dateKey }).lean(),
     isToday ? LiveLocation.find({}).lean() : Promise.resolve([]),
   ]);
 
@@ -218,26 +312,30 @@ export const getTeamLiveLocations = async ({ date } = {}) => {
     historyByUser.get(uid).push(formatHistoryPoint(h));
   }
 
+  const attendanceByUser = new Map(
+    attendanceDocs.map((a) => [String(a.userId), a])
+  );
   const liveByUser = new Map(liveDocs.map((l) => [String(l.userId), l]));
 
   const locations = users.map((u) => {
     const uid = String(u._id);
     const history = historyByUser.get(uid) || [];
+    const attendance = attendanceByUser.get(uid) || null;
 
     if (isToday) {
       const live = liveByUser.get(uid);
       if (live) {
-        return formatLocationRecord(live, u, history);
+        return formatLocationRecord(live, u, history, attendance);
       }
       if (history.length > 0) {
-        return formatLocationRecord(history[0], u, history);
+        return formatLocationRecord(history[0], u, history, attendance);
       }
-      return formatLocationRecord(null, u, []);
+      return formatLocationRecord(null, u, [], attendance);
     }
 
     // Past date: show latest checkpoint recorded on that date
     const latestOnDate = history[0] || null;
-    return formatLocationRecord(latestOnDate, u, history);
+    return formatLocationRecord(latestOnDate, u, history, attendance);
   });
 
   return { dateKey, isToday, locations };

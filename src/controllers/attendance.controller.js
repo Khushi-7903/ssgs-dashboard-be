@@ -6,6 +6,8 @@ import {
   getMonthlyAttendance,
   punchIn,
   punchOut,
+  recordLoginAttendance,
+  recordLogoutAttendance,
   upsertAttendanceEntry,
 } from "../services/attendance.service.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -20,6 +22,28 @@ export const checkOut = asyncHandler(async (req, res) => {
   const { lat = null, lng = null, accuracy = null } = req.body || {};
   const record = await punchOut({ userId: req.user.id, lat, lng, accuracy });
   return sendSuccess(res, 200, "Logged out successfully", { record });
+});
+
+export const autoLogin = asyncHandler(async (req, res) => {
+  const { lat = null, lng = null, accuracy = null } = req.body || {};
+  const record = await recordLoginAttendance({
+    userId: req.user.id,
+    lat,
+    lng,
+    accuracy,
+  });
+  return sendSuccess(res, 200, "Login attendance recorded", { record });
+});
+
+export const autoLogout = asyncHandler(async (req, res) => {
+  const { lat = null, lng = null, accuracy = null } = req.body || {};
+  const record = await recordLogoutAttendance({
+    userId: req.user.id,
+    lat,
+    lng,
+    accuracy,
+  });
+  return sendSuccess(res, 200, "Logout attendance recorded", { record });
 });
 
 export const getMyLogs = asyncHandler(async (req, res) => {
