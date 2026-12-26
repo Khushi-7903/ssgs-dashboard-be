@@ -10,12 +10,25 @@ import { errorHandler, notFoundHandler } from "./middleware/error.middleware.js"
 
 const app = express();
 
+const allowedOrigins = String(env.clientUrl || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const isLocalDevOrigin = (origin) =>
+  env.nodeEnv === "development" &&
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+
 app.use(helmet());
 app.use(
   cors({
-    origin: env.clientUrl,
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin) || isLocalDevOrigin(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
     credentials: true,
-    // credentials: true,
   })
 );
 app.use(express.json());
