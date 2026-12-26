@@ -11,8 +11,14 @@ const getCookieOptions = () => ({
   maxAge: 7 * 24 * 60 * 60 * 1000,
 });
 
+const getClearCookieOptions = () => ({
+  httpOnly: true,
+  secure: env.nodeEnv === "production",
+  sameSite: env.nodeEnv === "production" ? "none" : "lax",
+});
+
 export const login = asyncHandler(async (req, res) => {
-  const { identifier, password } = req.body;
+  const { identifier, password } = req.body || {};
   const { token, user } = await authenticateUser({ identifier, password });
 
   res.cookie(COOKIE_NAMES.ACCESS_TOKEN, token, getCookieOptions());
@@ -20,7 +26,7 @@ export const login = asyncHandler(async (req, res) => {
 });
 
 export const logout = asyncHandler(async (_req, res) => {
-  res.clearCookie(COOKIE_NAMES.ACCESS_TOKEN, getCookieOptions());
+  res.clearCookie(COOKIE_NAMES.ACCESS_TOKEN, getClearCookieOptions());
   return sendSuccess(res, 200, "Logged out successfully");
 });
 

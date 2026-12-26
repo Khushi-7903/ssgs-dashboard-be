@@ -48,6 +48,7 @@ async function seedUsers() {
     });
 
     if (existing) {
+      existing.email = item.email;
       existing.role = item.role;
       existing.passwordHash = passwordHash;
       await existing.save();
