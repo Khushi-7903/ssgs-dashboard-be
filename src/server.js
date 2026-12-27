@@ -1,16 +1,20 @@
 import app from "./app.js";
 import { env } from "./config/env.js";
 import { connectDB, disconnectDB } from "./config/db.js";
+import { startKeepAlive } from "./utils/keepAlive.js";
 
 async function startServer() {
   await connectDB();
 
+  let stopKeepAlive = () => {};
   const server = app.listen(env.port, () => {
     console.log(`[Server] Running in ${env.nodeEnv} mode on port ${env.port}`);
+    stopKeepAlive = startKeepAlive();
   });
 
   const shutdown = async (signal) => {
     console.log(`[Server] ${signal} received. Closing gracefully...`);
+    stopKeepAlive();
     server.close(async () => {
       await disconnectDB();
       process.exit(0);

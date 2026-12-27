@@ -3,6 +3,7 @@ import { Attendance } from "../models/Attendance.js";
 import { LiveLocation } from "../models/LiveLocation.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getDateKey } from "../utils/dateTime.js";
+import { hasValidCoords } from "../utils/geo.js";
 import { reverseGeocode, reverseGeocodeDetailed } from "./geocode.service.js";
 import {
   formatAttendanceSummary,
@@ -10,6 +11,25 @@ import {
   upsertMyLiveLocation,
 } from "./location.service.js";
 import { emitToRole } from "./sse.service.js";
+
+const assertValidLiveCoords = (lat, lng, actionLabel) => {
+  if (!hasValidCoords(lat, lng)) {
+    throw new ApiError(
+      400,
+      `Live location is required to ${actionLabel}. Please turn ON location and try again.`
+    );
+  }
+};
+
+const toLocationPoint = (locPoint) => ({
+  lat: locPoint.lat,
+  lng: locPoint.lng,
+  accuracy: locPoint.accuracy,
+  address: locPoint.address,
+  shortAddress: locPoint.shortAddress,
+  nearbyPlaces: locPoint.nearbyPlaces,
+  addressDetails: locPoint.addressDetails,
+});
 
 const resolveFullLocationPoint = async (userId, lat, lng, accuracy) => {
   let finalLat = lat;
@@ -91,6 +111,9 @@ const formatRecord = (doc) => ({
   outLocation: doc.outLocation?.address || "",
 });
 
+const isLeaveRecord = (record) =>
+  Boolean(record?.reason && String(record.reason).trim());
+
 export const punchIn = async ({
   userId,
   lat = null,
@@ -101,24 +124,21 @@ export const punchIn = async ({
   const dateKey = getDateKey(now);
 
   const existing = await Attendance.findOne({ userId, dateKey });
+  if (isLeaveRecord(existing)) {
+    throw new ApiError(400, "Cannot log in on a leave day");
+  }
   if (existing) {
     throw new ApiError(400, "Already logged in for today");
   }
+
+  assertValidLiveCoords(lat, lng, "Log In");
 
   const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const record = await Attendance.create({
     userId,
     dateKey,
     inTimestamp: now,
-    inLocation: {
-      lat: locPoint.lat,
-      lng: locPoint.lng,
-      accuracy: locPoint.accuracy,
-      address: locPoint.address,
-      shortAddress: locPoint.shortAddress,
-      nearbyPlaces: locPoint.nearbyPlaces,
-      addressDetails: locPoint.addressDetails,
-    },
+    inLocation: toLocationPoint(locPoint),
   });
 
   if (locPoint.lat != null && locPoint.lng != null && !locPoint.usedFallback) {
@@ -127,6 +147,13 @@ export const punchIn = async ({
       lat: locPoint.lat,
       lng: locPoint.lng,
       accuracy: locPoint.accuracy,
+      eventType: "LOGIN",
+      preResolvedGeo: {
+        formattedAddress: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      },
     }).catch(() => {});
   }
   emitAttendanceUpdate(userId, dateKey, record);
@@ -147,9 +174,14 @@ export const punchOut = async ({
   if (!record) {
     throw new ApiError(400, "Please log in first before logging out");
   }
+  if (isLeaveRecord(record)) {
+    throw new ApiError(400, "Cannot log out on a leave day");
+  }
   if (record.outTimestamp) {
     throw new ApiError(400, "Already logged out for today");
   }
+
+  assertValidLiveCoords(lat, lng, "Log Out");
 
   const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const workingSeconds = Math.max(
@@ -158,15 +190,7 @@ export const punchOut = async ({
   );
 
   record.outTimestamp = now;
-  record.outLocation = {
-    lat: locPoint.lat,
-    lng: locPoint.lng,
-    accuracy: locPoint.accuracy,
-    address: locPoint.address,
-    shortAddress: locPoint.shortAddress,
-    nearbyPlaces: locPoint.nearbyPlaces,
-    addressDetails: locPoint.addressDetails,
-  };
+  record.outLocation = toLocationPoint(locPoint);
   record.workingSeconds = workingSeconds;
   await record.save();
 
@@ -176,6 +200,13 @@ export const punchOut = async ({
       lat: locPoint.lat,
       lng: locPoint.lng,
       accuracy: locPoint.accuracy,
+      eventType: "LOGOUT",
+      preResolvedGeo: {
+        formattedAddress: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      },
     }).catch(() => {});
   }
   emitAttendanceUpdate(userId, dateKey, record);
@@ -193,27 +224,23 @@ export const recordLoginAttendance = async ({
   lng = null,
   accuracy = null,
 }) => {
+  assertValidLiveCoords(lat, lng, "Log In");
   const now = new Date();
   const dateKey = getDateKey(now);
   const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const hasCoords = locPoint.lat != null && locPoint.lng != null;
 
   let record = await Attendance.findOne({ userId, dateKey });
+  if (isLeaveRecord(record)) {
+    return formatRecord(record);
+  }
 
   if (!record) {
     record = await Attendance.create({
       userId,
       dateKey,
       inTimestamp: now,
-      inLocation: {
-        lat: locPoint.lat,
-        lng: locPoint.lng,
-        accuracy: locPoint.accuracy,
-        address: locPoint.address,
-        shortAddress: locPoint.shortAddress,
-        nearbyPlaces: locPoint.nearbyPlaces,
-        addressDetails: locPoint.addressDetails,
-      },
+      inLocation: toLocationPoint(locPoint),
     });
   } else {
     let changed = false;
@@ -222,15 +249,7 @@ export const recordLoginAttendance = async ({
       changed = true;
     }
     if (hasCoords && record.inLocation?.lat == null) {
-      record.inLocation = {
-        lat: locPoint.lat,
-        lng: locPoint.lng,
-        accuracy: locPoint.accuracy,
-        address: locPoint.address,
-        shortAddress: locPoint.shortAddress,
-        nearbyPlaces: locPoint.nearbyPlaces,
-        addressDetails: locPoint.addressDetails,
-      };
+      record.inLocation = toLocationPoint(locPoint);
       changed = true;
     }
     if (changed) {
@@ -261,12 +280,17 @@ export const recordLogoutAttendance = async ({
   lng = null,
   accuracy = null,
 }) => {
+  assertValidLiveCoords(lat, lng, "Log Out");
   const now = new Date();
   const dateKey = getDateKey(now);
   const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const hasCoords = locPoint.lat != null && locPoint.lng != null;
 
   let record = await Attendance.findOne({ userId, dateKey });
+  if (isLeaveRecord(record)) {
+    await markMyLocationOffline(userId).catch(() => {});
+    return formatRecord(record);
+  }
 
   if (!record) {
     record = await Attendance.create({
@@ -275,15 +299,7 @@ export const recordLogoutAttendance = async ({
       inTimestamp: now,
       outTimestamp: now,
       workingSeconds: 0,
-      outLocation: {
-        lat: locPoint.lat,
-        lng: locPoint.lng,
-        accuracy: locPoint.accuracy,
-        address: locPoint.address,
-        shortAddress: locPoint.shortAddress,
-        nearbyPlaces: locPoint.nearbyPlaces,
-        addressDetails: locPoint.addressDetails,
-      },
+      outLocation: toLocationPoint(locPoint),
     });
   } else {
     const startMs = record.inTimestamp
@@ -292,15 +308,7 @@ export const recordLogoutAttendance = async ({
     record.outTimestamp = now;
     record.workingSeconds = Math.max(0, Math.floor((now.getTime() - startMs) / 1000));
     if (hasCoords || !record.outLocation?.address) {
-      record.outLocation = {
-        lat: locPoint.lat,
-        lng: locPoint.lng,
-        accuracy: locPoint.accuracy,
-        address: locPoint.address,
-        shortAddress: locPoint.shortAddress,
-        nearbyPlaces: locPoint.nearbyPlaces,
-        addressDetails: locPoint.addressDetails,
-      };
+      record.outLocation = toLocationPoint(locPoint);
     }
     await record.save();
   }
@@ -346,15 +354,25 @@ export const upsertAttendanceEntry = async ({
   dateKey,
   inTime = "",
   outTime = "",
-  reason = "",
 }) => {
-  if (!dateKey) {
-    throw new ApiError(400, "dateKey is required");
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey))) {
+    throw new ApiError(400, "Valid dateKey (YYYY-MM-DD) is required");
   }
 
   let record = await Attendance.findOne({ userId, dateKey });
-  const parsedIn = inTime ? parseIstDateTime(dateKey, inTime) : null;
-  const parsedOut = outTime ? parseIstDateTime(dateKey, outTime) : null;
+  if (isLeaveRecord(record)) {
+    throw new ApiError(400, "Cannot edit attendance on a leave day");
+  }
+  const cleanIn = String(inTime || "").trim();
+  const cleanOut = String(outTime || "").trim();
+  const parsedIn = cleanIn ? parseIstDateTime(dateKey, cleanIn) : null;
+  const parsedOut = cleanOut ? parseIstDateTime(dateKey, cleanOut) : null;
+  if (cleanIn && !parsedIn) {
+    throw new ApiError(400, "Invalid Log In time format");
+  }
+  if (cleanOut && !parsedOut) {
+    throw new ApiError(400, "Invalid Log Out time format");
+  }
 
   const finalIn = parsedIn || record?.inTimestamp || null;
   const finalOut = parsedOut || record?.outTimestamp || null;
@@ -375,15 +393,33 @@ export const upsertAttendanceEntry = async ({
       inTimestamp: finalIn,
       outTimestamp: finalOut,
       workingSeconds,
-      reason: String(reason || "").trim(),
     });
   } else {
     record.inTimestamp = finalIn;
     record.outTimestamp = finalOut;
     record.workingSeconds = workingSeconds;
-    record.reason = String(reason || "").trim();
     await record.save();
   }
 
+  return formatRecord(record);
+};
+
+export const applyLeaveReasonToAttendance = async ({
+  userId,
+  dateKey,
+  reason = "",
+  leaveType = "PAID",
+}) => {
+  if (!dateKey) {
+    throw new ApiError(400, "dateKey is required");
+  }
+  const cleanReason = String(reason || "").trim();
+  const cleanLeaveType =
+    String(leaveType || "PAID").toUpperCase() === "UNPAID" ? "UNPAID" : "PAID";
+  const record = await Attendance.findOneAndUpdate(
+    { userId, dateKey },
+    { $set: { reason: cleanReason, leaveType: cleanLeaveType } },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  );
   return formatRecord(record);
 };

@@ -1,0 +1,25 @@
+name: Backend Health Check
+
+on:
+  schedule:
+    # Ping every 10 minutes to prevent Render free-tier 15-minute idle sleep
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping backend /health endpoint
+        env:
+          HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || secrets.BACKEND_HEALTH_URL }}
+        run: |
+          if [ -z "$HEALTH_URL" ]; then
+            echo "BACKEND_HEALTH_URL is not set. Add it in GitHub Repo Settings -> Secrets and variables -> Actions (e.g. https://your-service.onrender.com/health)."
+            exit 1
+          fi
+
+          echo "Checking $HEALTH_URL"
+          curl -fsS --retry 2 --retry-delay 5 --max-time 30 "$HEALTH_URL"
+          echo ""
+          echo "Backend is healthy."

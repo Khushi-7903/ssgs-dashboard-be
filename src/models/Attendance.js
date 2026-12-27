@@ -67,6 +67,11 @@ const attendanceSchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    leaveType: {
+      type: String,
+      enum: ["PAID", "UNPAID", ""],
+      default: "",
+    },
   },
   {
     timestamps: true,

@@ -54,11 +54,13 @@ export const emitToUser = (userId, event, data) => {
   }
 };
 
-export const emitToRole = (role, event, data) => {
+export const emitToRole = (role, event, data, { excludeUserId = null } = {}) => {
   const targetRole = Number(role);
+  const excluded = excludeUserId ? String(excludeUserId) : null;
   for (const set of clientsByUser.values()) {
     for (const client of set) {
       if (client.role !== targetRole) continue;
+      if (excluded && client.userId === excluded) continue;
       try {
         writeEvent(client.res, event, data);
       } catch {

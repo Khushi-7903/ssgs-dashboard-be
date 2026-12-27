@@ -2,7 +2,11 @@ import { APPROVAL_STATUS, NOTIFICATION_TYPES, ROLES } from "../config/constants.
 import { Attendance } from "../models/Attendance.js";
 import { Notification } from "../models/Notification.js";
 import { ApiError } from "../utils/ApiError.js";
-import { upsertAttendanceEntry } from "./attendance.service.js";
+import {
+  applyLeaveReasonToAttendance,
+  upsertAttendanceEntry,
+} from "./attendance.service.js";
+import { deductApprovedLeave, getMyLeaveBalance } from "./leave.service.js";
 import { emitToRole, emitToUser } from "./sse.service.js";
 
 const toIstHHmm = (dateVal) => {
@@ -59,11 +63,45 @@ export const createTimeChangeNotification = async ({
     throw new ApiError(400, "dateKey is required");
   }
 
+  const cleanInTime = String(inTime || "").trim();
+  const cleanOutTime = String(outTime || "").trim();
+  const hhmmRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+  if (!cleanInTime && !cleanOutTime) {
+    throw new ApiError(400, "Please provide at least Log In or Log Out time");
+  }
+  if (cleanInTime && !hhmmRegex.test(cleanInTime)) {
+    throw new ApiError(400, "Invalid Log In time format (expected HH:mm)");
+  }
+  if (cleanOutTime && !hhmmRegex.test(cleanOutTime)) {
+    throw new ApiError(400, "Invalid Log Out time format (expected HH:mm)");
+  }
+  if (cleanInTime && cleanOutTime && cleanOutTime < cleanInTime) {
+    throw new ApiError(400, "Log Out time cannot be earlier than Log In time");
+  }
+
   const finalTargetUserId = targetUserId || requester.id;
+  const existingPending = await Notification.findOne({
+    type: NOTIFICATION_TYPES.TIME_CHANGE,
+    targetUserId: finalTargetUserId,
+    dateKey,
+    status: APPROVAL_STATUS.PENDING,
+  }).lean();
+  if (existingPending) {
+    throw new ApiError(
+      400,
+      `A pending attendance change request already exists for ${dateKey}.`
+    );
+  }
+
   const existingAttendance = await Attendance.findOne({
     userId: finalTargetUserId,
     dateKey,
   }).lean();
+
+  if (existingAttendance?.reason && String(existingAttendance.reason).trim()) {
+    throw new ApiError(400, "Cannot edit attendance on a leave day");
+  }
 
   const doc = await Notification.create({
     type: NOTIFICATION_TYPES.TIME_CHANGE,
@@ -75,24 +113,125 @@ export const createTimeChangeNotification = async ({
     payload: {
       oldInTime: toIstHHmm(existingAttendance?.inTimestamp),
       oldOutTime: toIstHHmm(existingAttendance?.outTimestamp),
-      inTime: String(inTime || "").trim(),
-      outTime: String(outTime || "").trim(),
+      inTime: cleanInTime,
+      outTime: cleanOutTime,
       reason: cleanReason,
     },
     status: APPROVAL_STATUS.PENDING,
   });
 
-  emitToRole(ROLES.OWNER, "notification:created", {
-    id: doc._id,
-    type: doc.type,
-    dateKey: doc.dateKey,
-  });
+  emitToRole(
+    ROLES.OWNER,
+    "notification:created",
+    {
+      id: doc._id,
+      type: doc.type,
+      dateKey: doc.dateKey,
+    },
+    { excludeUserId: requester.role === ROLES.OWNER ? requester.id : null }
+  );
 
   return formatNotification(doc);
 };
 
-export const listNotifications = async ({ status = "", type = "" } = {}) => {
+export const createLeaveNotification = async ({
+  requester,
+  targetUserId,
+  dateKey,
+  reason = "",
+  leaveType = "PAID",
+}) => {
+  const cleanReason = String(reason || "").trim();
+  if (!cleanReason) {
+    throw new ApiError(400, "Leave reason is mandatory");
+  }
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey))) {
+    throw new ApiError(400, "Valid dateKey (YYYY-MM-DD) is required");
+  }
+
+  const cleanLeaveType = String(leaveType || "PAID").toUpperCase();
+  if (cleanLeaveType !== "PAID" && cleanLeaveType !== "UNPAID") {
+    throw new ApiError(400, "Leave type must be PAID or UNPAID");
+  }
+
+  const finalTargetUserId = targetUserId || requester.id;
+  const existingAttendance = await Attendance.findOne({
+    userId: finalTargetUserId,
+    dateKey,
+  }).lean();
+  if (existingAttendance?.inTimestamp || existingAttendance?.outTimestamp) {
+    throw new ApiError(
+      400,
+      `Cannot apply for leave on ${dateKey} because attendance is already recorded.`
+    );
+  }
+
+  const year = Number(String(dateKey).slice(0, 4));
+  const balance = await getMyLeaveBalance({ userId: finalTargetUserId, year });
+  if (cleanLeaveType === "PAID") {
+    if (!balance?.isConfigured) {
+      throw new ApiError(
+        400,
+        `Leave quota is not configured for ${year}. Please meet the Owner or apply for Unpaid leave.`
+      );
+    }
+    if (balance.remainingLeaves <= 0) {
+      throw new ApiError(
+        400,
+        `Your set leave quota for ${year} is finished. Please meet the Owner or select Unpaid leave.`
+      );
+    }
+  }
+
+  const existing = await Notification.findOne({
+    type: NOTIFICATION_TYPES.LEAVE,
+    targetUserId: finalTargetUserId,
+    dateKey,
+    status: { $in: [APPROVAL_STATUS.PENDING, APPROVAL_STATUS.APPROVED] },
+  }).lean();
+
+  if (existing) {
+    throw new ApiError(
+      400,
+      `A leave request for ${dateKey} is already ${existing.status.toLowerCase()}.`
+    );
+  }
+
+  const doc = await Notification.create({
+    type: NOTIFICATION_TYPES.LEAVE,
+    requesterId: requester.id,
+    requesterName: requester.name,
+    requesterUsername: requester.username,
+    targetUserId: finalTargetUserId,
+    dateKey,
+    payload: {
+      reason: cleanReason,
+      leaveType: cleanLeaveType,
+    },
+    status: APPROVAL_STATUS.PENDING,
+  });
+
+  emitToRole(
+    ROLES.OWNER,
+    "notification:created",
+    {
+      id: doc._id,
+      type: doc.type,
+      dateKey: doc.dateKey,
+    },
+    { excludeUserId: requester.role === ROLES.OWNER ? requester.id : null }
+  );
+
+  return formatNotification(doc);
+};
+
+export const listNotifications = async ({
+  viewerId = null,
+  status = "",
+  type = "",
+} = {}) => {
   const filter = {};
+  if (viewerId) filter.requesterId = { $ne: viewerId };
   if (status) filter.status = String(status).toUpperCase();
   if (type) filter.type = String(type).toUpperCase();
 
@@ -104,8 +243,10 @@ export const listNotifications = async ({ status = "", type = "" } = {}) => {
   return docs.map(formatNotification);
 };
 
-export const getPendingNotificationCount = async () => {
-  return Notification.countDocuments({ status: APPROVAL_STATUS.PENDING });
+export const getPendingNotificationCount = async ({ viewerId = null } = {}) => {
+  const filter = { status: APPROVAL_STATUS.PENDING };
+  if (viewerId) filter.requesterId = { $ne: viewerId };
+  return Notification.countDocuments(filter);
 };
 
 export const reviewNotification = async ({ id, reviewer, decision }) => {
@@ -121,21 +262,39 @@ export const reviewNotification = async ({ id, reviewer, decision }) => {
   if (!doc) {
     throw new ApiError(404, "Notification not found");
   }
+  if (String(doc.requesterId) === String(reviewer.id)) {
+    throw new ApiError(
+      403,
+      "You cannot review your own request. Another owner must review it."
+    );
+  }
   if (doc.status !== APPROVAL_STATUS.PENDING) {
     throw new ApiError(400, `Request is already ${doc.status.toLowerCase()}`);
   }
 
-  if (
-    cleanDecision === APPROVAL_STATUS.APPROVED &&
-    doc.type === NOTIFICATION_TYPES.TIME_CHANGE
-  ) {
-    await upsertAttendanceEntry({
-      userId: doc.targetUserId,
-      dateKey: doc.dateKey,
-      inTime: doc.payload?.inTime || "",
-      outTime: doc.payload?.outTime || "",
-      reason: doc.payload?.reason || "",
-    });
+  if (cleanDecision === APPROVAL_STATUS.APPROVED) {
+    if (doc.type === NOTIFICATION_TYPES.TIME_CHANGE) {
+      await upsertAttendanceEntry({
+        userId: doc.targetUserId,
+        dateKey: doc.dateKey,
+        inTime: doc.payload?.inTime || "",
+        outTime: doc.payload?.outTime || "",
+      });
+    } else if (doc.type === NOTIFICATION_TYPES.LEAVE) {
+      const approvedLeaveType = doc.payload?.leaveType || "PAID";
+      await deductApprovedLeave({
+        userId: doc.targetUserId,
+        dateKey: doc.dateKey,
+        days: 1,
+        leaveType: approvedLeaveType,
+      });
+      await applyLeaveReasonToAttendance({
+        userId: doc.targetUserId,
+        dateKey: doc.dateKey,
+        reason: doc.payload?.reason || "",
+        leaveType: approvedLeaveType,
+      });
+    }
   }
 
   doc.status = cleanDecision;
@@ -168,13 +327,11 @@ export const listEmployeeAlerts = async ({ userId, status = "" } = {}) => {
   const cleanStatus = String(status || "").toUpperCase();
   const filter = {
     ...employeeAlertFilter(userId),
-    status: cleanStatus
-      ? cleanStatus
-      : { $in: [APPROVAL_STATUS.APPROVED, APPROVAL_STATUS.REJECTED] },
+    ...(cleanStatus ? { status: cleanStatus } : {}),
   };
 
   const docs = await Notification.find(filter)
-    .sort({ reviewedAt: -1, createdAt: -1 })
+    .sort({ updatedAt: -1, createdAt: -1 })
     .limit(100)
     .lean();
 

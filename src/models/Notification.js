@@ -38,6 +38,11 @@ const notificationSchema = new mongoose.Schema(
       inTime: { type: String, default: "" },
       outTime: { type: String, default: "" },
       reason: { type: String, default: "", trim: true },
+      leaveType: {
+        type: String,
+        enum: ["PAID", "UNPAID", ""],
+        default: "",
+      },
     },
     status: {
       type: String,

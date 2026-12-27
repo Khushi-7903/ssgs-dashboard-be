@@ -5,6 +5,7 @@ import { LocationHistory } from "../models/LocationHistory.js";
 import { User } from "../models/User.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getDateKey } from "../utils/dateTime.js";
+import { haversineMeters } from "../utils/geo.js";
 import { reverseGeocodeDetailed } from "./geocode.service.js";
 import { emitToRole } from "./sse.service.js";
 
@@ -12,28 +13,14 @@ const RE_GEOCODE_DISTANCE_METERS = 15;
 const HISTORY_MIN_DISTANCE_METERS = 30;
 const HISTORY_MIN_INTERVAL_MS = 5 * 60 * 1000;
 
-const toRadians = (deg) => (deg * Math.PI) / 180;
-
-const haversineMeters = (lat1, lng1, lat2, lng2) => {
-  const R = 6371000;
-  const dLat = toRadians(lat2 - lat1);
-  const dLng = toRadians(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRadians(lat1)) *
-      Math.cos(toRadians(lat2)) *
-      Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-};
-
 const formatHistoryPoint = (h) => ({
   id: String(h._id),
+  eventType: h.eventType || "LOGIN",
   lat: h.lat,
   lng: h.lng,
   accuracy: h.accuracy ?? null,
   address: h.address || "",
   shortAddress: h.shortAddress || "",
-  nearbyPlaces: h.nearbyPlaces || [],
   addressDetails: h.addressDetails || {},
   recordedAt: h.recordedAt,
 });
@@ -110,7 +97,14 @@ const formatLocationRecord = (
   return base;
 };
 
-export const upsertMyLiveLocation = async ({ userId, lat, lng, accuracy }) => {
+export const upsertMyLiveLocation = async ({
+  userId,
+  lat,
+  lng,
+  accuracy,
+  eventType = "LOGIN",
+  preResolvedGeo = null,
+}) => {
   const parsedLat = Number(lat);
   const parsedLng = Number(lng);
   const parsedAccuracy = accuracy != null ? Number(accuracy) : null;
@@ -126,26 +120,29 @@ export const upsertMyLiveLocation = async ({ userId, lat, lng, accuracy }) => {
     throw new ApiError(400, "Valid latitude and longitude are required");
   }
 
-  const existing = await LiveLocation.findOne({ userId }).lean();
-  let geo = null;
+  const normalizedEvent =
+    String(eventType || "").toUpperCase() === "LOGOUT" ? "LOGOUT" : "LOGIN";
 
-  if (
-    existing &&
-    existing.address &&
-    existing.nearbyPlaces?.length > 0 &&
-    existing.lat != null &&
-    existing.lng != null &&
-    haversineMeters(existing.lat, existing.lng, parsedLat, parsedLng) <
-      RE_GEOCODE_DISTANCE_METERS
-  ) {
-    geo = {
-      formattedAddress: existing.address,
-      shortAddress: existing.shortAddress || existing.address,
-      nearbyPlaces: existing.nearbyPlaces || [],
-      addressDetails: existing.addressDetails || {},
-    };
-  } else {
-    geo = await reverseGeocodeDetailed(parsedLat, parsedLng);
+  let geo = preResolvedGeo;
+  if (!geo) {
+    const existing = await LiveLocation.findOne({ userId }).lean();
+    if (
+      existing &&
+      existing.address &&
+      existing.lat != null &&
+      existing.lng != null &&
+      haversineMeters(existing.lat, existing.lng, parsedLat, parsedLng) <
+        RE_GEOCODE_DISTANCE_METERS
+    ) {
+      geo = {
+        formattedAddress: existing.address,
+        shortAddress: existing.shortAddress || existing.address,
+        nearbyPlaces: existing.nearbyPlaces || [],
+        addressDetails: existing.addressDetails || {},
+      };
+    } else {
+      geo = await reverseGeocodeDetailed(parsedLat, parsedLng);
+    }
   }
 
   const now = new Date();
@@ -164,65 +161,32 @@ export const upsertMyLiveLocation = async ({ userId, lat, lng, accuracy }) => {
         shortAddress: geo.shortAddress || "",
         nearbyPlaces: geo.nearbyPlaces || [],
         addressDetails: geo.addressDetails || {},
-        isTracking: true,
+        isTracking: normalizedEvent === "LOGIN",
         lastUpdatedAt: now,
       },
     },
     { new: true, upsert: true, setDefaultsOnInsert: true }
   ).populate("userId", "name username email role designation");
 
-  // Record date-wise history checkpoint if moved >= 30m or >= 5 min elapsed
+  // Store only 2 checkpoints per day: LOGIN and LOGOUT
   const dateKey = getDateKey(now);
-  const lastHistory = await LocationHistory.findOne({ userId, dateKey })
-    .sort({ recordedAt: -1 })
-    .lean();
-
-  const shouldLogHistory =
-    !lastHistory ||
-    now.getTime() - new Date(lastHistory.recordedAt).getTime() >=
-      HISTORY_MIN_INTERVAL_MS ||
-    haversineMeters(lastHistory.lat, lastHistory.lng, parsedLat, parsedLng) >=
-      HISTORY_MIN_DISTANCE_METERS;
-
-  let latestPoint = lastHistory ? formatHistoryPoint(lastHistory) : null;
-  if (shouldLogHistory) {
-    const createdHistory = await LocationHistory.create({
-      userId,
-      dateKey,
-      lat: parsedLat,
-      lng: parsedLng,
-      accuracy: cleanAccuracy,
-      address: geo.formattedAddress || "",
-      shortAddress: geo.shortAddress || "",
-      nearbyPlaces: geo.nearbyPlaces || [],
-      addressDetails: geo.addressDetails || {},
-      recordedAt: now,
-    });
-    latestPoint = formatHistoryPoint(createdHistory);
-  }
-
-  // Backfill today's Attendance.inLocation if login happened before GPS lock completed
-  await Attendance.findOneAndUpdate(
-    {
-      userId,
-      dateKey,
-      inTimestamp: { $ne: null },
-      "inLocation.lat": null,
-    },
+  const createdHistory = await LocationHistory.findOneAndUpdate(
+    { userId, dateKey, eventType: normalizedEvent },
     {
       $set: {
-        inLocation: {
-          lat: parsedLat,
-          lng: parsedLng,
-          accuracy: cleanAccuracy,
-          address: geo.formattedAddress || "",
-          shortAddress: geo.shortAddress || "",
-          nearbyPlaces: geo.nearbyPlaces || [],
-          addressDetails: geo.addressDetails || {},
-        },
+        lat: parsedLat,
+        lng: parsedLng,
+        accuracy: cleanAccuracy,
+        address: geo.formattedAddress || "",
+        shortAddress: geo.shortAddress || "",
+        nearbyPlaces: geo.nearbyPlaces || [],
+        addressDetails: geo.addressDetails || {},
+        recordedAt: now,
       },
-    }
-  ).catch(() => {});
+    },
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  );
+  const latestPoint = formatHistoryPoint(createdHistory);
 
   const formatted = formatLocationRecord(
     updated,

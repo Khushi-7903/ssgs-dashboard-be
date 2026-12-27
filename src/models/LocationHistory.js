@@ -26,6 +26,11 @@ const locationHistorySchema = new mongoose.Schema(
       type: String, // YYYY-MM-DD (IST)
       required: true,
     },
+    eventType: {
+      type: String,
+      enum: ["LOGIN", "LOGOUT"],
+      default: "LOGIN",
+    },
     lat: { type: Number, required: true },
     lng: { type: Number, required: true },
     accuracy: { type: Number, default: null },

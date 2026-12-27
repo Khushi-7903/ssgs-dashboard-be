@@ -20,7 +20,7 @@ router.post("/check-in", checkIn);
 router.post("/check-out", checkOut);
 router.post("/auto-login", autoLogin);
 router.post("/auto-logout", autoLogout);
-router.patch("/entry", updateEntry);
+router.patch("/entry", requireRole(ROLES.OWNER), updateEntry);
 router.get("/my", getMyLogs);
 router.get("/team", requireRole(ROLES.OWNER), getTeamLogs);
 

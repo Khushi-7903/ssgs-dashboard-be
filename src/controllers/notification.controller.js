@@ -1,4 +1,4 @@
-import { AUDIT_ACTIONS } from "../config/constants.js";
+import { AUDIT_ACTIONS, ROLES } from "../config/constants.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { sendSuccess } from "../utils/ApiResponse.js";
 import { logActivity } from "../services/activity.service.js";
@@ -35,19 +35,28 @@ export const requestTimeChange = asyncHandler(async (req, res) => {
     reason,
   });
 
-  return sendSuccess(res, 201, "Time change approval request sent to owner", {
+  const message =
+    req.user.role === ROLES.OWNER
+      ? "Time change approval request sent to the other owner"
+      : "Time change approval request sent to owners";
+
+  return sendSuccess(res, 201, message, {
     notification,
   });
 });
 
 export const getNotifications = asyncHandler(async (req, res) => {
   const { status, type } = req.query;
-  const notifications = await listNotifications({ status, type });
+  const notifications = await listNotifications({
+    viewerId: req.user.id,
+    status,
+    type,
+  });
   return sendSuccess(res, 200, "Notifications fetched", { notifications });
 });
 
-export const getPendingCount = asyncHandler(async (_req, res) => {
-  const count = await getPendingNotificationCount();
+export const getPendingCount = asyncHandler(async (req, res) => {
+  const count = await getPendingNotificationCount({ viewerId: req.user.id });
   return sendSuccess(res, 200, "Pending count fetched", { count });
 });
 
