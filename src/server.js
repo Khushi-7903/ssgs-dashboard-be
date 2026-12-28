@@ -17,6 +17,7 @@ async function startServer() {
     stopKeepAlive();
     server.close(async () => {
       await disconnectDB();
+      // await disconnectDB();
       process.exit(0);
     });
   };

@@ -7,6 +7,7 @@ import attendanceRoutes from "./attendance.routes.js";
 import leaveRoutes from "./leave.routes.js";
 import notificationRoutes from "./notification.routes.js";
 import locationRoutes from "./location.routes.js";
+import inquiryRoutes from "./inquiry.routes.js";
 
 const router = Router();
 
@@ -26,5 +27,6 @@ router.use("/attendance", attendanceRoutes);
 router.use("/leaves", leaveRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/locations", locationRoutes);
+router.use("/inquiries", inquiryRoutes);
 
 export default router;
