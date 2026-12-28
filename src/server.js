@@ -13,6 +13,7 @@ async function startServer() {
     console.log(`[Server] ${signal} received. Closing gracefully...`);
     server.close(async () => {
       await disconnectDB();
+      // await disconnectDB();
       process.exit(0);
     });
   };
