@@ -9,8 +9,8 @@ import {
 } from "../services/inquiry.service.js";
 
 export const getInquiries = asyncHandler(async (req, res) => {
-  const { year, month, status, search, mode } = req.query;
-  const result = await listInquiries({ year, month, status, search, mode });
+  const { year, month, date, status, search, mode } = req.query;
+  const result = await listInquiries({ year, month, date, status, search, mode });
   return sendSuccess(res, 200, "Inquiries fetched", result);
 });
 

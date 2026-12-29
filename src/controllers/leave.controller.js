@@ -1,6 +1,9 @@
 import { AUDIT_ACTIONS, ROLES } from "../config/constants.js";
+import { User } from "../models/User.js";
+import { ApiError } from "../utils/ApiError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { sendSuccess } from "../utils/ApiResponse.js";
+import { comparePassword } from "../utils/crypto.js";
 import { logActivity } from "../services/activity.service.js";
 import {
   allocateYearlyLeaves,
@@ -47,7 +50,20 @@ export const getTeamBalances = asyncHandler(async (req, res) => {
 });
 
 export const setYearlyLeaves = asyncHandler(async (req, res) => {
-  const { target, year, totalLeaves } = req.body || {};
+  const { target, year, totalLeaves, password } = req.body || {};
+  if (typeof password !== "string" || !password) {
+    throw new ApiError(400, "Password is required to save leave quota");
+  }
+
+  const actorDoc = await User.findById(req.user.id).select("+passwordHash");
+  if (!actorDoc || !actorDoc.isActive) {
+    throw new ApiError(401, "User not found or inactive");
+  }
+  const isMatch = await comparePassword(password, actorDoc.passwordHash);
+  if (!isMatch) {
+    throw new ApiError(401, "Incorrect password");
+  }
+
   const result = await allocateYearlyLeaves({
     target,
     year,
@@ -67,6 +83,13 @@ export const setYearlyLeaves = asyncHandler(async (req, res) => {
     entityId: result.records[0]?.id || undefined,
     entityName: targetLabel,
     summary: `Set ${result.year} yearly leaves to ${result.totalLeaves} days for ${targetLabel}`,
+    changes: [
+      {
+        field: `Yearly Quota (${result.year})`,
+        oldValue: result.previousTotalLeaves != null ? `${result.previousTotalLeaves} days` : "Previous",
+        newValue: `${result.totalLeaves} days`,
+      },
+    ],
   });
 
   return sendSuccess(

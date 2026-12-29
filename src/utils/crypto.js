@@ -20,19 +20,23 @@ export const signToken = (payload, expiresIn = env.jwtExpiresIn) => {
   if (!env.jwtSecret) {
     throw new Error("Missing JWT_SECRET in environment variables");
   }
-  return jwt.sign(payload, env.jwtSecret, { expiresIn });
+  return jwt.sign(payload, env.jwtSecret, { expiresIn, algorithm: "HS256" });
 };
 
 export const verifyToken = (token) => {
   if (!env.jwtSecret) {
     throw new Error("Missing JWT_SECRET in environment variables");
   }
-  return jwt.verify(token, env.jwtSecret);
+  return jwt.verify(token, env.jwtSecret, { algorithms: ["HS256"] });
 };
 
 // Symmetric encryption (AES-256-GCM) for optional sensitive text
-const getEncryptionKey = () =>
-  crypto.createHash("sha256").update(env.jwtSecret || "ssgs-fallback-key").digest();
+const getEncryptionKey = () => {
+  if (!env.jwtSecret) {
+    throw new Error("Missing JWT_SECRET in environment variables");
+  }
+  return crypto.createHash("sha256").update(env.jwtSecret).digest();
+};
 
 export const encryptText = (plainText) => {
   const iv = crypto.randomBytes(12);

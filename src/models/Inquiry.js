@@ -74,6 +74,26 @@ const inquirySchema = new mongoose.Schema(
       default: INQUIRY_STATUSES.INQUIRY,
       required: true,
     },
+    startedDate: {
+      type: String, // YYYY-MM-DD
+      default: "",
+      trim: true,
+    },
+    startedTime: {
+      type: String, // HH:mm
+      default: "",
+      trim: true,
+    },
+    completedDate: {
+      type: String, // YYYY-MM-DD
+      default: "",
+      trim: true,
+    },
+    completedTime: {
+      type: String, // HH:mm
+      default: "",
+      trim: true,
+    },
     notes: {
       type: [inquiryNoteSchema],
       default: [],

@@ -28,6 +28,10 @@ const leaveBalanceSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    isConfigured: {
+      type: Boolean,
+      default: true,
+    },
     updatedById: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

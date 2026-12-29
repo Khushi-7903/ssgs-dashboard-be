@@ -1,9 +1,15 @@
 import { ROLES } from "../config/constants.js";
 import { Attendance } from "../models/Attendance.js";
 import { LiveLocation } from "../models/LiveLocation.js";
+import { User } from "../models/User.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getDateKey } from "../utils/dateTime.js";
 import { hasValidCoords } from "../utils/geo.js";
+import {
+  assertActiveUser,
+  assertValidObjectId,
+  isValidCalendarDateKey,
+} from "../utils/validators.js";
 import { reverseGeocode, reverseGeocodeDetailed } from "./geocode.service.js";
 import {
   formatAttendanceSummary,
@@ -36,8 +42,8 @@ const resolveFullLocationPoint = async (userId, lat, lng, accuracy) => {
   let finalLng = lng;
   let finalAccuracy = accuracy;
 
-  // Fallback to recent LiveLocation (within 5 min) if browser GPS timed out during login/logout
-  if (finalLat == null || finalLng == null) {
+  // Fallback to recent LiveLocation (within 30 min) if browser GPS timed out during login/logout
+  if (!hasValidCoords(finalLat, finalLng)) {
     const recentLive = await LiveLocation.findOne({ userId }).lean();
     if (
       recentLive &&
@@ -111,8 +117,13 @@ const formatRecord = (doc) => ({
   outLocation: doc.outLocation?.address || "",
 });
 
-const isLeaveRecord = (record) =>
-  Boolean(record?.reason && String(record.reason).trim());
+export const isLeaveRecord = (record) =>
+  Boolean(
+    record &&
+      !record.inTimestamp &&
+      !record.outTimestamp &&
+      (record.leaveType || (record.reason && String(record.reason).trim()))
+  );
 
 export const punchIn = async ({
   userId,
@@ -170,15 +181,33 @@ export const punchOut = async ({
   const now = new Date();
   const dateKey = getDateKey(now);
 
-  const record = await Attendance.findOne({ userId, dateKey });
+  let targetDateKey = dateKey;
+  let record = await Attendance.findOne({ userId, dateKey });
   if (!record) {
-    throw new ApiError(400, "Please log in first before logging out");
+    const yesterdayKey = getDateKey(
+      new Date(now.getTime() - 24 * 60 * 60 * 1000)
+    );
+    const yRec = await Attendance.findOne({ userId, dateKey: yesterdayKey });
+    if (
+      yRec &&
+      yRec.inTimestamp != null &&
+      !yRec.outTimestamp &&
+      !isLeaveRecord(yRec)
+    ) {
+      record = yRec;
+      targetDateKey = yesterdayKey;
+    } else {
+      throw new ApiError(400, "Please log in first before logging out");
+    }
   }
   if (isLeaveRecord(record)) {
     throw new ApiError(400, "Cannot log out on a leave day");
   }
   if (record.outTimestamp) {
     throw new ApiError(400, "Already logged out for today");
+  }
+  if (!record.inTimestamp) {
+    throw new ApiError(400, "Please log in first before logging out");
   }
 
   assertValidLiveCoords(lat, lng, "Log Out");
@@ -209,7 +238,7 @@ export const punchOut = async ({
       },
     }).catch(() => {});
   }
-  emitAttendanceUpdate(userId, dateKey, record);
+  emitAttendanceUpdate(userId, targetDateKey, record);
 
   return formatRecord(record);
 };
@@ -224,10 +253,10 @@ export const recordLoginAttendance = async ({
   lng = null,
   accuracy = null,
 }) => {
-  assertValidLiveCoords(lat, lng, "Log In");
+  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
+  assertValidLiveCoords(locPoint.lat, locPoint.lng, "Log In");
   const now = new Date();
   const dateKey = getDateKey(now);
-  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const hasCoords = locPoint.lat != null && locPoint.lng != null;
 
   let record = await Attendance.findOne({ userId, dateKey });
@@ -280,38 +309,35 @@ export const recordLogoutAttendance = async ({
   lng = null,
   accuracy = null,
 }) => {
-  assertValidLiveCoords(lat, lng, "Log Out");
+  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
+  assertValidLiveCoords(locPoint.lat, locPoint.lng, "Log Out");
   const now = new Date();
   const dateKey = getDateKey(now);
-  const locPoint = await resolveFullLocationPoint(userId, lat, lng, accuracy);
   const hasCoords = locPoint.lat != null && locPoint.lng != null;
 
-  let record = await Attendance.findOne({ userId, dateKey });
+  const record = await Attendance.findOne({ userId, dateKey });
   if (isLeaveRecord(record)) {
     await markMyLocationOffline(userId).catch(() => {});
     return formatRecord(record);
   }
 
-  if (!record) {
-    record = await Attendance.create({
-      userId,
-      dateKey,
-      inTimestamp: now,
-      outTimestamp: now,
-      workingSeconds: 0,
-      outLocation: toLocationPoint(locPoint),
-    });
-  } else {
-    const startMs = record.inTimestamp
-      ? new Date(record.inTimestamp).getTime()
-      : now.getTime();
-    record.outTimestamp = now;
-    record.workingSeconds = Math.max(0, Math.floor((now.getTime() - startMs) / 1000));
-    if (hasCoords || !record.outLocation?.address) {
-      record.outLocation = toLocationPoint(locPoint);
-    }
-    await record.save();
+  if (!record || !record.inTimestamp) {
+    await markMyLocationOffline(userId).catch(() => {});
+    return null;
   }
+
+  if (record.outTimestamp) {
+    await markMyLocationOffline(userId).catch(() => {});
+    return formatRecord(record);
+  }
+
+  const startMs = new Date(record.inTimestamp).getTime();
+  record.outTimestamp = now;
+  record.workingSeconds = Math.max(0, Math.floor((now.getTime() - startMs) / 1000));
+  if (hasCoords || !record.outLocation?.address) {
+    record.outLocation = toLocationPoint(locPoint);
+  }
+  await record.save();
 
   if (hasCoords && !locPoint.usedFallback) {
     await upsertMyLiveLocation({
@@ -319,6 +345,13 @@ export const recordLogoutAttendance = async ({
       lat: locPoint.lat,
       lng: locPoint.lng,
       accuracy: locPoint.accuracy,
+      eventType: "LOGOUT",
+      preResolvedGeo: {
+        formattedAddress: locPoint.address,
+        shortAddress: locPoint.shortAddress,
+        nearbyPlaces: locPoint.nearbyPlaces,
+        addressDetails: locPoint.addressDetails,
+      },
     }).catch(() => {});
   }
   await markMyLocationOffline(userId).catch(() => {});
@@ -328,8 +361,26 @@ export const recordLogoutAttendance = async ({
 };
 
 export const getMonthlyAttendance = async ({ userId, year, month }) => {
-  const y = Number(year) || new Date().getFullYear();
-  const m = String(Number(month) || new Date().getMonth() + 1).padStart(2, "0");
+  assertValidObjectId(userId, "userId");
+  const userExists = await User.exists({ _id: userId });
+  if (!userExists) {
+    throw new ApiError(404, "User not found");
+  }
+
+  const [istY, istM] = getDateKey(new Date()).split("-").map(Number);
+  const y =
+    year !== undefined && year !== "" && year !== null ? Number(year) : istY;
+  const mNum =
+    month !== undefined && month !== "" && month !== null ? Number(month) : istM;
+
+  if (!Number.isInteger(y) || y < 2020 || y > 2100) {
+    throw new ApiError(400, "Valid year (2020-2100) is required");
+  }
+  if (!Number.isInteger(mNum) || mNum < 1 || mNum > 12) {
+    throw new ApiError(400, "Valid month (1-12) is required");
+  }
+
+  const m = String(mNum).padStart(2, "0");
   const prefix = `^${y}-${m}-`;
 
   const docs = await Attendance.find({
@@ -340,6 +391,16 @@ export const getMonthlyAttendance = async ({ userId, year, month }) => {
     .lean();
 
   return docs.map(formatRecord);
+};
+
+const toIstHHmm = (dateVal) => {
+  if (!dateVal) return "";
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(dateVal));
 };
 
 const parseIstDateTime = (dateKey, timeStr) => {
@@ -355,30 +416,62 @@ export const upsertAttendanceEntry = async ({
   inTime = "",
   outTime = "",
 }) => {
-  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey))) {
+  assertValidObjectId(userId, "userId");
+  await assertActiveUser(userId);
+
+  if (!isValidCalendarDateKey(String(dateKey || ""))) {
     throw new ApiError(400, "Valid dateKey (YYYY-MM-DD) is required");
+  }
+  if (String(dateKey) > getDateKey()) {
+    throw new ApiError(400, "Cannot edit attendance for future dates");
   }
 
   let record = await Attendance.findOne({ userId, dateKey });
   if (isLeaveRecord(record)) {
     throw new ApiError(400, "Cannot edit attendance on a leave day");
   }
+
   const cleanIn = String(inTime || "").trim();
   const cleanOut = String(outTime || "").trim();
-  const parsedIn = cleanIn ? parseIstDateTime(dateKey, cleanIn) : null;
-  const parsedOut = cleanOut ? parseIstDateTime(dateKey, cleanOut) : null;
-  if (cleanIn && !parsedIn) {
-    throw new ApiError(400, "Invalid Log In time format");
+  if (!cleanIn && !cleanOut) {
+    throw new ApiError(400, "Please provide at least Log In or Log Out time");
   }
-  if (cleanOut && !parsedOut) {
-    throw new ApiError(400, "Invalid Log Out time format");
+
+  const hhmmRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (cleanIn && !hhmmRegex.test(cleanIn)) {
+    throw new ApiError(400, "Invalid Log In time format (expected HH:mm)");
+  }
+  if (cleanOut && !hhmmRegex.test(cleanOut)) {
+    throw new ApiError(400, "Invalid Log Out time format (expected HH:mm)");
+  }
+
+  let parsedIn = null;
+  if (cleanIn) {
+    parsedIn =
+      record?.inTimestamp && toIstHHmm(record.inTimestamp) === cleanIn
+        ? new Date(record.inTimestamp)
+        : parseIstDateTime(dateKey, cleanIn);
+    if (!parsedIn) {
+      throw new ApiError(400, "Invalid Log In time format");
+    }
+  }
+
+  let parsedOut = null;
+  if (cleanOut) {
+    parsedOut =
+      record?.outTimestamp && toIstHHmm(record.outTimestamp) === cleanOut
+        ? new Date(record.outTimestamp)
+        : parseIstDateTime(dateKey, cleanOut);
+    if (!parsedOut) {
+      throw new ApiError(400, "Invalid Log Out time format");
+    }
   }
 
   const finalIn = parsedIn || record?.inTimestamp || null;
   const finalOut = parsedOut || record?.outTimestamp || null;
 
-  if (finalIn && finalOut && finalOut.getTime() < finalIn.getTime()) {
-    throw new ApiError(400, "Log Out time cannot be earlier than Log In time");
+  if (finalIn && finalOut && finalOut.getTime() <= finalIn.getTime()) {
+    throw new ApiError(400, "Log Out time must be after Log In time");
   }
 
   const workingSeconds =

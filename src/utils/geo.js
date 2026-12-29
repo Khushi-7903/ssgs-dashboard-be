@@ -15,19 +15,23 @@ export const haversineMeters = (lat1, lng1, lat2, lng2) => {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 };
 
+const toFiniteCoord = (v) => {
+  if (typeof v === "number") {
+    return Number.isFinite(v) ? v : null;
+  }
+  if (typeof v === "string" && v.trim() !== "") {
+    const num = Number(v);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+};
+
 /**
  * Validates that latitude and longitude are finite numbers within valid Earth bounds.
  */
 export const hasValidCoords = (lat, lng) => {
-  if (lat == null || lng == null || lat === "" || lng === "") return false;
-  const numLat = Number(lat);
-  const numLng = Number(lng);
-  return (
-    Number.isFinite(numLat) &&
-    Number.isFinite(numLng) &&
-    numLat >= -90 &&
-    numLat <= 90 &&
-    numLng >= -180 &&
-    numLng <= 180
-  );
+  const numLat = toFiniteCoord(lat);
+  const numLng = toFiniteCoord(lng);
+  if (numLat === null || numLng === null) return false;
+  return numLat >= -90 && numLat <= 90 && numLng >= -180 && numLng <= 180;
 };

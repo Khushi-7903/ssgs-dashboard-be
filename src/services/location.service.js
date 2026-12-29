@@ -5,7 +5,8 @@ import { LocationHistory } from "../models/LocationHistory.js";
 import { User } from "../models/User.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getDateKey } from "../utils/dateTime.js";
-import { haversineMeters } from "../utils/geo.js";
+import { hasValidCoords, haversineMeters } from "../utils/geo.js";
+import { isValidCalendarDateKey } from "../utils/validators.js";
 import { reverseGeocodeDetailed } from "./geocode.service.js";
 import { emitToRole } from "./sse.service.js";
 
@@ -105,23 +106,35 @@ export const upsertMyLiveLocation = async ({
   eventType = "LOGIN",
   preResolvedGeo = null,
 }) => {
-  const parsedLat = Number(lat);
-  const parsedLng = Number(lng);
-  const parsedAccuracy = accuracy != null ? Number(accuracy) : null;
-
-  if (
-    !Number.isFinite(parsedLat) ||
-    !Number.isFinite(parsedLng) ||
-    parsedLat < -90 ||
-    parsedLat > 90 ||
-    parsedLng < -180 ||
-    parsedLng > 180
-  ) {
+  if (!hasValidCoords(lat, lng)) {
     throw new ApiError(400, "Valid latitude and longitude are required");
   }
 
+  const parsedLat = Number(lat);
+  const parsedLng = Number(lng);
+  const parsedAccuracy =
+    accuracy != null && accuracy !== "" ? Number(accuracy) : null;
+
+  const upperEvent = String(eventType || "LOGIN").toUpperCase();
   const normalizedEvent =
-    String(eventType || "").toUpperCase() === "LOGOUT" ? "LOGOUT" : "LOGIN";
+    upperEvent === "LOGOUT"
+      ? "LOGOUT"
+      : upperEvent === "UPDATE"
+      ? "UPDATE"
+      : "LOGIN";
+
+  const now = new Date();
+  const dateKey = getDateKey(now);
+
+  // Only track live updates while logged in for attendance (after Log In and before Log Out)
+  if (normalizedEvent === "UPDATE") {
+    const todayAtt = await Attendance.findOne({ userId, dateKey })
+      .select("inTimestamp outTimestamp")
+      .lean();
+    if (!todayAtt?.inTimestamp || todayAtt?.outTimestamp) {
+      return null;
+    }
+  }
 
   let geo = preResolvedGeo;
   if (!geo) {
@@ -145,7 +158,6 @@ export const upsertMyLiveLocation = async ({
     }
   }
 
-  const now = new Date();
   const cleanAccuracy = Number.isFinite(parsedAccuracy)
     ? Math.round(parsedAccuracy)
     : null;
@@ -161,19 +173,26 @@ export const upsertMyLiveLocation = async ({
         shortAddress: geo.shortAddress || "",
         nearbyPlaces: geo.nearbyPlaces || [],
         addressDetails: geo.addressDetails || {},
-        isTracking: normalizedEvent === "LOGIN",
+        isTracking: normalizedEvent !== "LOGOUT",
         lastUpdatedAt: now,
       },
     },
     { new: true, upsert: true, setDefaultsOnInsert: true }
   ).populate("userId", "name username email role designation");
 
-  // Store only 2 checkpoints per day: LOGIN and LOGOUT
-  const dateKey = getDateKey(now);
-  const createdHistory = await LocationHistory.findOneAndUpdate(
-    { userId, dateKey, eventType: normalizedEvent },
-    {
-      $set: {
+  // Record LOGIN, periodic UPDATE (every 5m or 30m move), and LOGOUT checkpoints
+  let createdHistory = null;
+
+  if (normalizedEvent === "UPDATE") {
+    const latestForDay = await LocationHistory.findOne({ userId, dateKey })
+      .sort({ recordedAt: -1 })
+      .lean();
+
+    if (!latestForDay) {
+      createdHistory = await LocationHistory.create({
+        userId,
+        dateKey,
+        eventType: "LOGIN",
         lat: parsedLat,
         lng: parsedLng,
         accuracy: cleanAccuracy,
@@ -182,11 +201,53 @@ export const upsertMyLiveLocation = async ({
         nearbyPlaces: geo.nearbyPlaces || [],
         addressDetails: geo.addressDetails || {},
         recordedAt: now,
+      });
+    } else {
+      const elapsedMs = now.getTime() - new Date(latestForDay.recordedAt).getTime();
+      const movedMeters = haversineMeters(
+        latestForDay.lat,
+        latestForDay.lng,
+        parsedLat,
+        parsedLng
+      );
+      if (
+        elapsedMs >= HISTORY_MIN_INTERVAL_MS ||
+        movedMeters >= HISTORY_MIN_DISTANCE_METERS
+      ) {
+        createdHistory = await LocationHistory.create({
+          userId,
+          dateKey,
+          eventType: "UPDATE",
+          lat: parsedLat,
+          lng: parsedLng,
+          accuracy: cleanAccuracy,
+          address: geo.formattedAddress || "",
+          shortAddress: geo.shortAddress || "",
+          nearbyPlaces: geo.nearbyPlaces || [],
+          addressDetails: geo.addressDetails || {},
+          recordedAt: now,
+        });
+      }
+    }
+  } else {
+    createdHistory = await LocationHistory.findOneAndUpdate(
+      { userId, dateKey, eventType: normalizedEvent },
+      {
+        $set: {
+          lat: parsedLat,
+          lng: parsedLng,
+          accuracy: cleanAccuracy,
+          address: geo.formattedAddress || "",
+          shortAddress: geo.shortAddress || "",
+          nearbyPlaces: geo.nearbyPlaces || [],
+          addressDetails: geo.addressDetails || {},
+          recordedAt: now,
+        },
       },
-    },
-    { new: true, upsert: true, setDefaultsOnInsert: true }
-  );
-  const latestPoint = formatHistoryPoint(createdHistory);
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
+  }
+  const latestPoint = createdHistory ? formatHistoryPoint(createdHistory) : null;
 
   const formatted = formatLocationRecord(
     updated,
@@ -217,10 +278,14 @@ export const markMyLocationOffline = async (userId) => {
 
 export const getMyLiveLocation = async (userId, { date } = {}) => {
   const todayKey = getDateKey();
-  const dateKey =
-    typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
-      ? date.trim()
-      : todayKey;
+  let dateKey = todayKey;
+  if (date !== undefined && date !== null && String(date).trim() !== "") {
+    const trimmedDate = String(date).trim();
+    if (!isValidCalendarDateKey(trimmedDate)) {
+      throw new ApiError(400, "Valid date (YYYY-MM-DD) is required");
+    }
+    dateKey = trimmedDate;
+  }
   const isToday = dateKey === todayKey;
 
   const [userDoc, historyDocs, attendanceDoc, liveDoc] = await Promise.all([
@@ -253,10 +318,14 @@ export const getMyLiveLocation = async (userId, { date } = {}) => {
 
 export const getTeamLiveLocations = async ({ date } = {}) => {
   const todayKey = getDateKey();
-  const dateKey =
-    typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
-      ? date.trim()
-      : todayKey;
+  let dateKey = todayKey;
+  if (date !== undefined && date !== null && String(date).trim() !== "") {
+    const trimmedDate = String(date).trim();
+    if (!isValidCalendarDateKey(trimmedDate)) {
+      throw new ApiError(400, "Valid date (YYYY-MM-DD) is required");
+    }
+    dateKey = trimmedDate;
+  }
   const isToday = dateKey === todayKey;
 
   const [users, historyDocs, attendanceDocs, liveDocs] = await Promise.all([

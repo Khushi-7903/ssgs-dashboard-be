@@ -8,12 +8,13 @@ import {
 } from "../services/location.service.js";
 
 export const updateMyLocation = asyncHandler(async (req, res) => {
-  const { lat, lng, accuracy } = req.body;
+  const { lat, lng, accuracy } = req.body || {};
   const location = await upsertMyLiveLocation({
     userId: req.user.id,
     lat,
     lng,
     accuracy,
+    eventType: "UPDATE",
   });
   return sendSuccess(res, 200, "Live location updated", { location });
 });

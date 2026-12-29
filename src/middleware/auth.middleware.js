@@ -22,6 +22,10 @@ export const requireAuth = asyncHandler(async (req, _res, next) => {
     throw new ApiError(401, "Invalid or expired session");
   }
 
-  req.user = await findUserById(decoded.sub);
+  if (typeof decoded.tv !== "number") {
+    throw new ApiError(401, "Invalid or expired session");
+  }
+
+  req.user = await findUserById(decoded.sub, decoded.tv);
   next();
 });

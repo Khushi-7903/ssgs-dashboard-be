@@ -6,6 +6,14 @@ import { logActivity } from "./activity.service.js";
 
 const VALID_STATUS_SET = new Set(Object.values(INQUIRY_STATUSES));
 
+const getTimeHHmm = (date = new Date()) =>
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(date));
+
 const formatInquiry = (doc) => ({
   id: String(doc._id),
   inquiryDate: doc.inquiryDate,
@@ -18,6 +26,10 @@ const formatInquiry = (doc) => ({
   information: doc.information || "",
   description: doc.description || "",
   status: doc.status || INQUIRY_STATUSES.INQUIRY,
+  startedDate: doc.startedDate || "",
+  startedTime: doc.startedTime || "",
+  completedDate: doc.completedDate || "",
+  completedTime: doc.completedTime || "",
   notes: (doc.notes || []).map((n) => ({
     id: String(n._id),
     noteDate: n.noteDate,
@@ -39,6 +51,7 @@ const buildMonthKey = (dateStr) => {
 export const listInquiries = async ({
   year,
   month,
+  date,
   status,
   search,
   mode,
@@ -46,7 +59,15 @@ export const listInquiries = async ({
   const currentMonthKey = getDateKey().slice(0, 7);
   const baseFilter = {};
 
-  if (mode === "history") {
+  if (date && /^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+    const d = String(date).trim();
+    baseFilter.$or = [
+      { inquiryDate: d },
+      { startedDate: d },
+      { completedDate: d },
+      { "notes.noteDate": d },
+    ];
+  } else if (mode === "history") {
     if (year && month && String(month) !== "ALL") {
       const y = Number(year);
       const m = String(Number(month)).padStart(2, "0");
@@ -68,22 +89,46 @@ export const listInquiries = async ({
     } else {
       baseFilter.monthKey = { $lt: currentMonthKey };
     }
-  } else if (year && month && String(month) !== "ALL") {
+  } else if (year && String(year) !== "ALL" && month && String(month) !== "ALL") {
     const y = Number(year);
     const m = String(Number(month)).padStart(2, "0");
     if (Number.isFinite(y) && Number(month) >= 1 && Number(month) <= 12) {
-      baseFilter.monthKey = `${y}-${m}`;
+      const regex = new RegExp(`^${y}-${m}-`);
+      baseFilter.$or = [
+        { inquiryDate: regex },
+        { startedDate: regex },
+        { completedDate: regex },
+        { "notes.noteDate": regex },
+      ];
     }
-  } else if (year && String(month) === "ALL") {
+  } else if (year && String(year) !== "ALL") {
     const y = Number(year);
     if (Number.isFinite(y)) {
-      baseFilter.monthKey = { $regex: `^${y}-` };
+      const regex = new RegExp(`^${y}-`);
+      baseFilter.$or = [
+        { inquiryDate: regex },
+        { startedDate: regex },
+        { completedDate: regex },
+        { "notes.noteDate": regex },
+      ];
     }
-  } else {
-    baseFilter.monthKey = currentMonthKey;
+  } else if (month && String(month) !== "ALL") {
+    const m = String(Number(month)).padStart(2, "0");
+    if (Number(month) >= 1 && Number(month) <= 12) {
+      const regex = new RegExp(`^\\d{4}-${m}-`);
+      baseFilter.$or = [
+        { inquiryDate: regex },
+        { startedDate: regex },
+        { completedDate: regex },
+        { "notes.noteDate": regex },
+      ];
+    }
   }
 
-  const queryFilter = { ...baseFilter };
+  const queryFilter =
+    baseFilter.$or && search && String(search).trim()
+      ? { $and: [baseFilter] }
+      : { ...baseFilter };
 
   if (status && VALID_STATUS_SET.has(status)) {
     queryFilter.status = status;
@@ -94,7 +139,7 @@ export const listInquiries = async ({
       .trim()
       .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const regex = new RegExp(escaped, "i");
-    queryFilter.$or = [
+    const searchOr = [
       { projectName: regex },
       { location: regex },
       { email: regex },
@@ -102,6 +147,11 @@ export const listInquiries = async ({
       { information: regex },
       { description: regex },
     ];
+    if (queryFilter.$and) {
+      queryFilter.$and.push({ $or: searchOr });
+    } else {
+      queryFilter.$or = searchOr;
+    }
   }
 
   const [docs, monthDocs] = await Promise.all([
@@ -155,9 +205,15 @@ export const createInquiry = async ({ actor, payload = {} }) => {
     });
   }
 
+  const cleanTime = String(payload.inquiryTime || "").trim();
+  const isStartedOrDone =
+    status === INQUIRY_STATUSES.IN_PROGRESS ||
+    status === INQUIRY_STATUSES.COMPLETED;
+  const isDone = status === INQUIRY_STATUSES.COMPLETED;
+
   const created = await Inquiry.create({
     inquiryDate,
-    inquiryTime: String(payload.inquiryTime || "").trim(),
+    inquiryTime: cleanTime,
     monthKey: buildMonthKey(inquiryDate),
     projectName,
     location: String(payload.location || "").trim(),
@@ -166,6 +222,10 @@ export const createInquiry = async ({ actor, payload = {} }) => {
     information: String(payload.information || "").trim(),
     description: String(payload.description || "").trim(),
     status,
+    startedDate: isStartedOrDone ? inquiryDate : "",
+    startedTime: isStartedOrDone ? cleanTime || getTimeHHmm() : "",
+    completedDate: isDone ? inquiryDate : "",
+    completedTime: isDone ? cleanTime || getTimeHHmm() : "",
     notes,
     createdBy: actor.id,
   });
@@ -173,10 +233,10 @@ export const createInquiry = async ({ actor, payload = {} }) => {
   await logActivity({
     actor,
     action: AUDIT_ACTIONS.CREATE,
-    entityType: "INQUIRY",
+    entityType: "WORK",
     entityId: created._id,
     entityName: projectName,
-    summary: `Created inquiry "${projectName}" (${inquiryDate})`,
+    summary: `Created work "${projectName}" (${inquiryDate})`,
   });
 
   return formatInquiry(created);
@@ -188,9 +248,19 @@ export const updateInquiry = async ({ id, actor, payload = {} }) => {
     throw new ApiError(404, "Inquiry not found");
   }
 
+  const changes = [];
+  const trackChange = (field, oldVal, newVal) => {
+    const oldStr = String(oldVal ?? "");
+    const newStr = String(newVal ?? "");
+    if (oldStr !== newStr) {
+      changes.push({ field, oldValue: oldStr || "--", newValue: newStr || "--" });
+    }
+  };
+
   if (payload.projectName !== undefined) {
     const cleanName = String(payload.projectName).trim();
     if (!cleanName) throw new ApiError(400, "Project name cannot be empty");
+    trackChange("Project Name", doc.projectName, cleanName);
     doc.projectName = cleanName;
   }
 
@@ -199,33 +269,69 @@ export const updateInquiry = async ({ id, actor, payload = {} }) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
       throw new ApiError(400, "Valid inquiry date (YYYY-MM-DD) is required");
     }
+    trackChange("Date", doc.inquiryDate, cleanDate);
     doc.inquiryDate = cleanDate;
     doc.monthKey = buildMonthKey(cleanDate);
   }
 
   if (payload.inquiryTime !== undefined) {
-    doc.inquiryTime = String(payload.inquiryTime || "").trim();
+    const nextVal = String(payload.inquiryTime || "").trim();
+    trackChange("Time", doc.inquiryTime, nextVal);
+    doc.inquiryTime = nextVal;
   }
   if (payload.location !== undefined) {
-    doc.location = String(payload.location || "").trim();
+    const nextVal = String(payload.location || "").trim();
+    trackChange("Location", doc.location, nextVal);
+    doc.location = nextVal;
   }
   if (payload.email !== undefined) {
-    doc.email = String(payload.email || "").trim().toLowerCase();
+    const nextVal = String(payload.email || "").trim().toLowerCase();
+    trackChange("Email", doc.email, nextVal);
+    doc.email = nextVal;
   }
   if (payload.contact !== undefined) {
-    doc.contact = String(payload.contact || "").trim();
+    const nextVal = String(payload.contact || "").trim();
+    trackChange("Contact", doc.contact, nextVal);
+    doc.contact = nextVal;
   }
   if (payload.information !== undefined) {
-    doc.information = String(payload.information || "").trim();
+    const nextVal = String(payload.information || "").trim();
+    trackChange("Information", doc.information, nextVal);
+    doc.information = nextVal;
   }
   if (payload.description !== undefined) {
-    doc.description = String(payload.description || "").trim();
+    const nextVal = String(payload.description || "").trim();
+    trackChange("Description", doc.description, nextVal);
+    doc.description = nextVal;
   }
   if (payload.status !== undefined) {
     if (!VALID_STATUS_SET.has(payload.status)) {
       throw new ApiError(400, "Invalid inquiry status");
     }
+    const prevStatus = doc.status;
+    trackChange("Status", prevStatus, payload.status);
     doc.status = payload.status;
+
+    if (payload.status === INQUIRY_STATUSES.IN_PROGRESS) {
+      if (!doc.startedDate) {
+        doc.startedDate = getDateKey();
+        doc.startedTime = getTimeHHmm();
+      }
+      doc.completedDate = "";
+      doc.completedTime = "";
+    } else if (payload.status === INQUIRY_STATUSES.COMPLETED) {
+      if (!doc.startedDate) {
+        doc.startedDate = getDateKey();
+        doc.startedTime = getTimeHHmm();
+      }
+      if (!doc.completedDate || prevStatus !== INQUIRY_STATUSES.COMPLETED) {
+        doc.completedDate = getDateKey();
+        doc.completedTime = getTimeHHmm();
+      }
+    } else if (payload.status === INQUIRY_STATUSES.INQUIRY) {
+      doc.completedDate = "";
+      doc.completedTime = "";
+    }
   }
 
   await doc.save();
@@ -233,10 +339,11 @@ export const updateInquiry = async ({ id, actor, payload = {} }) => {
   await logActivity({
     actor,
     action: AUDIT_ACTIONS.UPDATE,
-    entityType: "INQUIRY",
+    entityType: "WORK",
     entityId: doc._id,
     entityName: doc.projectName,
-    summary: `Updated inquiry "${doc.projectName}" (status: ${doc.status})`,
+    summary: `Updated work "${doc.projectName}" (status: ${doc.status})`,
+    changes: changes.length > 0 ? changes : null,
   });
 
   return formatInquiry(doc);
@@ -272,10 +379,17 @@ export const addInquiryNote = async ({ id, actor, payload = {} }) => {
   await logActivity({
     actor,
     action: AUDIT_ACTIONS.UPDATE,
-    entityType: "INQUIRY",
+    entityType: "WORK",
     entityId: doc._id,
     entityName: doc.projectName,
-    summary: `Added note to inquiry "${doc.projectName}" (${noteDate})`,
+    summary: `Added note to work "${doc.projectName}" (${noteDate})`,
+    changes: [
+      {
+        field: "Progress Note",
+        oldValue: "--",
+        newValue: `${noteDate}: ${description}`,
+      },
+    ],
   });
 
   return formatInquiry(doc);
@@ -290,10 +404,10 @@ export const deleteInquiry = async ({ id, actor }) => {
   await logActivity({
     actor,
     action: AUDIT_ACTIONS.DELETE,
-    entityType: "INQUIRY",
+    entityType: "WORK",
     entityId: doc._id,
     entityName: doc.projectName,
-    summary: `Deleted inquiry "${doc.projectName}"`,
+    summary: `Deleted work "${doc.projectName}"`,
   });
 
   return { id: String(doc._id) };

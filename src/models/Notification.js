@@ -28,6 +28,16 @@ const notificationSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
+    targetUserName: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    targetUserUsername: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     dateKey: {
       type: String,
       required: true,

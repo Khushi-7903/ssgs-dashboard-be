@@ -1,9 +1,10 @@
 import app from "./app.js";
-import { env } from "./config/env.js";
+import { env, validateEnv } from "./config/env.js";
 import { connectDB, disconnectDB } from "./config/db.js";
 import { startKeepAlive } from "./utils/keepAlive.js";
 
 async function startServer() {
+  validateEnv();
   await connectDB();
 
   let stopKeepAlive = () => {};

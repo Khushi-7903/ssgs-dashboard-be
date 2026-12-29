@@ -75,6 +75,13 @@ export const reviewRequest = asyncHandler(async (req, res) => {
     entityId: notification.id,
     entityName: notification.requesterName,
     summary: `${decision} ${notification.type.toLowerCase().replace("_", " ")} request by ${notification.requesterName} for ${notification.dateKey}`,
+    changes: [
+      {
+        field: "Request Status",
+        oldValue: "PENDING",
+        newValue: decision,
+      },
+    ],
   });
 
   return sendSuccess(res, 200, `Request ${decision.toLowerCase()}`, {

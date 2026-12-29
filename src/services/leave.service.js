@@ -2,9 +2,13 @@ import { ROLES } from "../config/constants.js";
 import { LeaveBalance } from "../models/LeaveBalance.js";
 import { User } from "../models/User.js";
 import { ApiError } from "../utils/ApiError.js";
+import { getDateKey } from "../utils/dateTime.js";
+import { assertActiveUser, assertValidObjectId } from "../utils/validators.js";
 
 const parseYear = (year) => {
-  const y = Number(year) || new Date().getFullYear();
+  const istYear = Number(getDateKey(new Date()).split("-")[0]);
+  const y =
+    year !== undefined && year !== "" && year !== null ? Number(year) : istYear;
   if (!Number.isInteger(y) || y < 2020 || y > 2100) {
     throw new ApiError(400, "Valid year is required");
   }
@@ -36,7 +40,7 @@ const formatBalance = (doc, userDoc = null) => {
     usedLeaves: used,
     unpaidLeaves: unpaid,
     remainingLeaves: remaining,
-    isConfigured: Boolean(doc),
+    isConfigured: Boolean(doc && doc.isConfigured !== false),
     updatedByName: doc?.updatedByName || "",
     updatedAt: doc?.updatedAt || null,
     user: userDoc
@@ -53,6 +57,8 @@ const formatBalance = (doc, userDoc = null) => {
 };
 
 export const getMyLeaveBalance = async ({ userId, year }) => {
+  assertValidObjectId(userId, "userId");
+  await assertActiveUser(userId);
   const y = parseYear(year);
   const doc = await LeaveBalance.findOne({ userId, year: y }).lean();
   return {
@@ -67,6 +73,7 @@ export const getUserLeaveBalance = async ({
   year,
 }) => {
   const desiredId = String(targetUserId || requester.id);
+  assertValidObjectId(desiredId, "targetUserId");
   if (requester.role !== ROLES.OWNER && desiredId !== String(requester.id)) {
     throw new ApiError(403, "You are not authorized to view this leave balance");
   }
@@ -88,29 +95,42 @@ export const deductApprovedLeave = async ({
       { userId, year: y },
       {
         $inc: { unpaidLeaves: days },
-        $setOnInsert: { totalLeaves: 0, usedLeaves: 0 },
+        $setOnInsert: { totalLeaves: 0, usedLeaves: 0, isConfigured: false },
       },
       { new: true, upsert: true, setDefaultsOnInsert: true }
     );
     return formatBalance(doc, { _id: userId });
   }
 
-  const doc = await LeaveBalance.findOne({ userId, year: y });
+  const doc = await LeaveBalance.findOneAndUpdate(
+    {
+      userId,
+      year: y,
+      isConfigured: { $ne: false },
+      $expr: { $gte: [{ $subtract: ["$totalLeaves", "$usedLeaves"] }, days] },
+    },
+    { $inc: { usedLeaves: days } },
+    { new: true }
+  );
+
   if (!doc) {
-    throw new ApiError(
-      400,
-      `Yearly leave quota for ${y} is not set for this user. Please set it in Manage Leave first.`
+    const existing = await LeaveBalance.findOne({ userId, year: y }).lean();
+    if (!existing || existing.isConfigured === false) {
+      throw new ApiError(
+        400,
+        `Yearly leave quota for ${y} is not set for this user. Please set it in Manage Leave first.`
+      );
+    }
+    const remaining = Math.max(
+      0,
+      Math.round(((existing.totalLeaves || 0) - (existing.usedLeaves || 0)) * 10) / 10
     );
-  }
-  const remaining = (doc.totalLeaves || 0) - (doc.usedLeaves || 0);
-  if (remaining < days) {
     throw new ApiError(
       400,
       `Your leave quota for ${y} is finished (${remaining} days remaining). Please meet the owner or apply for Unpaid leave.`
     );
   }
-  doc.usedLeaves = Math.round(((doc.usedLeaves || 0) + days) * 10) / 10;
-  await doc.save();
+
   return formatBalance(doc, { _id: userId });
 };
 
@@ -162,36 +182,46 @@ export const allocateYearlyLeaves = async ({
       role: ROLES.EMPLOYEE,
     }).lean();
   } else {
-    const user = await User.findOne({ _id: targetVal, isActive: true }).lean();
-    if (!user) {
-      throw new ApiError(404, "Selected user not found or inactive");
-    }
-    targetUsers = [user];
+    assertValidObjectId(targetVal, "target user ID");
+    const user = await assertActiveUser(targetVal);
+    targetUsers = [user.toObject ? user.toObject() : user];
   }
 
   if (targetUsers.length === 0) {
     throw new ApiError(404, "No active users found for selected target");
   }
 
-  const updatedRecords = [];
-  for (const u of targetUsers) {
-    const existing = await LeaveBalance.findOne({
-      userId: u._id,
-      year: y,
-    }).lean();
+  const existingBalances = await LeaveBalance.find({
+    userId: { $in: targetUsers.map((u) => u._id) },
+    year: y,
+  }).lean();
+  const existingByUser = new Map(
+    existingBalances.map((b) => [String(b.userId), b])
+  );
 
+  for (const u of targetUsers) {
+    const existing = existingByUser.get(String(u._id));
     if (existing && cleanTotal < (existing.usedLeaves || 0)) {
       throw new ApiError(
         400,
         `Total leaves (${cleanTotal}) cannot be less than already used leaves (${existing.usedLeaves}) for ${u.name}`
       );
     }
+  }
 
+  const previousTotalLeaves =
+    targetUsers.length === 1
+      ? existingByUser.get(String(targetUsers[0]._id))?.totalLeaves ?? null
+      : null;
+
+  const updatedRecords = [];
+  for (const u of targetUsers) {
     const doc = await LeaveBalance.findOneAndUpdate(
       { userId: u._id, year: y },
       {
         $set: {
           totalLeaves: cleanTotal,
+          isConfigured: true,
           updatedById: actor.id,
           updatedByName: actor.name,
         },
@@ -208,6 +238,7 @@ export const allocateYearlyLeaves = async ({
   return {
     year: y,
     totalLeaves: cleanTotal,
+    previousTotalLeaves,
     count: updatedRecords.length,
     target: targetVal,
     records: updatedRecords,

@@ -1,8 +1,20 @@
+const MAX_SSE_PER_USER = 5;
 const clientsByUser = new Map();
 
 const writeEvent = (res, event, data) => {
   res.write(`event: ${event}\n`);
   res.write(`data: ${JSON.stringify(data)}\n\n`);
+};
+
+const closeSseClient = (client) => {
+  if (client.heartbeat) {
+    clearInterval(client.heartbeat);
+  }
+  try {
+    client.res.end();
+  } catch {
+    // Ignore already-closed stream
+  }
 };
 
 export const registerSseClient = ({ userId, role, req, res }) => {
@@ -14,32 +26,51 @@ export const registerSseClient = ({ userId, role, req, res }) => {
   res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders?.();
 
-  const client = { userId: key, role: Number(role), res };
   if (!clientsByUser.has(key)) {
     clientsByUser.set(key, new Set());
   }
-  clientsByUser.get(key).add(client);
+  const set = clientsByUser.get(key);
+
+  while (set.size >= MAX_SSE_PER_USER) {
+    const oldest = set.values().next().value;
+    if (!oldest) break;
+    set.delete(oldest);
+    closeSseClient(oldest);
+  }
+
+  const client = { userId: key, role: Number(role), res, heartbeat: null };
+  set.add(client);
 
   writeEvent(res, "connected", { userId: key });
 
-  const heartbeat = setInterval(() => {
+  client.heartbeat = setInterval(() => {
     try {
       res.write(": ping\n\n");
     } catch {
-      clearInterval(heartbeat);
+      clearInterval(client.heartbeat);
     }
   }, 25000);
 
   req.on("close", () => {
-    clearInterval(heartbeat);
-    const set = clientsByUser.get(key);
-    if (set) {
-      set.delete(client);
-      if (set.size === 0) {
+    clearInterval(client.heartbeat);
+    const activeSet = clientsByUser.get(key);
+    if (activeSet) {
+      activeSet.delete(client);
+      if (activeSet.size === 0) {
         clientsByUser.delete(key);
       }
     }
   });
+};
+
+export const disconnectUserSse = (userId) => {
+  const key = String(userId);
+  const set = clientsByUser.get(key);
+  if (!set) return;
+  for (const client of set) {
+    closeSseClient(client);
+  }
+  clientsByUser.delete(key);
 };
 
 export const emitToUser = (userId, event, data) => {

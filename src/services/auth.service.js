@@ -7,7 +7,7 @@ import { comparePassword, signToken } from "../utils/crypto.js";
  */
 export const authenticateUser = async ({ identifier, password }) => {
   const normalized = String(identifier || "").trim().toLowerCase();
-  if (!normalized || !password) {
+  if (!normalized || typeof password !== "string" || !password) {
     throw new ApiError(400, "Username/Email and password are required");
   }
 
@@ -27,6 +27,7 @@ export const authenticateUser = async ({ identifier, password }) => {
   const token = signToken({
     sub: user._id.toString(),
     role: user.role,
+    tv: user.tokenVersion ?? 0,
   });
 
   return {
@@ -35,10 +36,16 @@ export const authenticateUser = async ({ identifier, password }) => {
   };
 };
 
-export const findUserById = async (userId) => {
+export const findUserById = async (userId, expectedTokenVersion = null) => {
   const user = await User.findById(userId);
   if (!user || !user.isActive) {
     throw new ApiError(401, "User not found or inactive");
+  }
+  if (
+    expectedTokenVersion !== null &&
+    (user.tokenVersion ?? 0) !== expectedTokenVersion
+  ) {
+    throw new ApiError(401, "Session expired. Please log in again.");
   }
   return user.toSafeJSON();
 };

@@ -34,7 +34,7 @@ export const listActivityLogs = async ({ action = "", entityType = "", limit = 1
 
   const logs = await ActivityLog.find(filter)
     .sort({ createdAt: -1 })
-    .limit(Math.min(Number(limit) || 100, 250))
+    .limit(Math.min(Math.max(Number(limit) || 100, 1), 250))
     .lean();
 
   return logs.map((item) => ({

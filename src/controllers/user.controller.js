@@ -9,8 +9,10 @@ import {
   updateUserById,
 } from "../services/user.service.js";
 
-export const getUsers = asyncHandler(async (_req, res) => {
-  const users = await listAllUsers();
+export const getUsers = asyncHandler(async (req, res) => {
+  const users = await listAllUsers({
+    activeOnly: req.query?.activeOnly === "true",
+  });
   return sendSuccess(res, 200, "Users fetched successfully", { users });
 });
 
@@ -30,7 +32,7 @@ export const addEmployee = asyncHandler(async (req, res) => {
 });
 
 export const editUser = asyncHandler(async (req, res) => {
-  const updated = await updateUserById(req.params.id, req.body);
+  const updated = await updateUserById(req.params.id, req.body, req.user.id);
   await logActivity({
     actor: req.user,
     action: AUDIT_ACTIONS.UPDATE,
