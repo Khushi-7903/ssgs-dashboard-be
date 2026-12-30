@@ -4,6 +4,7 @@ import { sendSuccess } from "../utils/ApiResponse.js";
 import { logActivity } from "../services/activity.service.js";
 import {
   getMonthlyAttendance,
+  getTodayAttendanceRecord,
   punchIn,
   punchOut,
   recordLoginAttendance,
@@ -44,6 +45,11 @@ export const autoLogout = asyncHandler(async (req, res) => {
     accuracy,
   });
   return sendSuccess(res, 200, "Logout attendance recorded", { record });
+});
+
+export const getToday = asyncHandler(async (req, res) => {
+  const record = await getTodayAttendanceRecord(req.user.id);
+  return sendSuccess(res, 200, "Today attendance fetched", { record });
 });
 
 export const getMyLogs = asyncHandler(async (req, res) => {

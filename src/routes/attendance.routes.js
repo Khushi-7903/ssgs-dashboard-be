@@ -9,6 +9,7 @@ import {
   checkOut,
   getMyLogs,
   getTeamLogs,
+  getToday,
   updateEntry,
 } from "../controllers/attendance.controller.js";
 
@@ -21,6 +22,7 @@ router.post("/check-out", checkOut);
 router.post("/auto-login", autoLogin);
 router.post("/auto-logout", autoLogout);
 router.patch("/entry", requireRole(ROLES.OWNER), updateEntry);
+router.get("/today", getToday);
 router.get("/my", getMyLogs);
 router.get("/team", requireRole(ROLES.OWNER), getTeamLogs);
 

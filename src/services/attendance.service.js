@@ -16,7 +16,7 @@ import {
   markMyLocationOffline,
   upsertMyLiveLocation,
 } from "./location.service.js";
-import { emitToRole } from "./sse.service.js";
+import { emitToRole, emitToUser } from "./sse.service.js";
 
 const assertValidLiveCoords = (lat, lng, actionLabel) => {
   if (!hasValidCoords(lat, lng)) {
@@ -92,11 +92,13 @@ const resolveFullLocationPoint = async (userId, lat, lng, accuracy) => {
 };
 
 const emitAttendanceUpdate = (userId, dateKey, recordDoc) => {
-  emitToRole(ROLES.OWNER, "attendance:updated", {
+  const payload = {
     userId: String(userId),
     dateKey,
     attendance: formatAttendanceSummary(recordDoc),
-  });
+  };
+  emitToUser(userId, "attendance:updated", payload);
+  emitToRole(ROLES.OWNER, "attendance:updated", payload);
 };
 
 const formatRecord = (doc) => ({
@@ -238,9 +240,16 @@ export const punchOut = async ({
       },
     }).catch(() => {});
   }
+  await markMyLocationOffline(userId).catch(() => {});
   emitAttendanceUpdate(userId, targetDateKey, record);
 
   return formatRecord(record);
+};
+
+export const getTodayAttendanceRecord = async (userId) => {
+  const dateKey = getDateKey(new Date());
+  const doc = await Attendance.findOne({ userId, dateKey }).lean();
+  return doc ? formatRecord(doc) : null;
 };
 
 /**
