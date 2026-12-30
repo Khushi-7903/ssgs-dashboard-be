@@ -24,7 +24,7 @@ export const login = asyncHandler(async (req, res) => {
   const { token, user } = await authenticateUser({ identifier, password });
 
   res.cookie(COOKIE_NAMES.ACCESS_TOKEN, token, getCookieOptions());
-  return sendSuccess(res, 200, "Login successful", { user });
+  return sendSuccess(res, 200, "Login successful", { user, token });
 });
 
 export const logout = asyncHandler(async (req, res) => {

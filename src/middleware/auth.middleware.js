@@ -9,7 +9,14 @@ export const requireAuth = asyncHandler(async (req, _res, next) => {
   const bearerToken = bearerHeader?.startsWith("Bearer ")
     ? bearerHeader.slice(7)
     : null;
-  const token = req.cookies?.[COOKIE_NAMES.ACCESS_TOKEN] || bearerToken;
+  const isSseStream =
+    req.method === "GET" && req.originalUrl?.includes("/notifications/stream");
+  const queryToken =
+    isSseStream && typeof req.query?.token === "string"
+      ? req.query.token.trim()
+      : null;
+  const token =
+    req.cookies?.[COOKIE_NAMES.ACCESS_TOKEN] || bearerToken || queryToken;
 
   if (!token) {
     throw new ApiError(401, "Authentication required");
