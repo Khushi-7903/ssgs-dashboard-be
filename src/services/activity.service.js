@@ -1,4 +1,5 @@
 import { ActivityLog } from "../models/ActivityLog.js";
+import { ApiError } from "../utils/ApiError.js";
 
 /**
  * Reusable audit logger for tracking CREATE / UPDATE / DELETE actions.
@@ -50,4 +51,12 @@ export const listActivityLogs = async ({ action = "", entityType = "", limit = 1
     changes: item.changes,
     createdAt: item.createdAt,
   }));
+};
+
+export const deleteActivityLog = async (id) => {
+  const deleted = await ActivityLog.findByIdAndDelete(id);
+  if (!deleted) {
+    throw new ApiError(404, "Activity log not found");
+  }
+  return { id: String(deleted._id) };
 };
